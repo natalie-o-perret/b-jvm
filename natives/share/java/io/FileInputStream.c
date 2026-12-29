@@ -6,6 +6,8 @@
 #include <sys/fcntl.h>
 #endif
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <limits.h>
 #include <unistd.h>
 
 DECLARE_NATIVE("java/io", FileInputStream, initIDs, "()V") { return value_null(); }
@@ -137,6 +139,14 @@ DECLARE_NATIVE("java/io", FileInputStream, available0, "()I") {
   if (unix_fd == 0 && thread->vm->poll_available_stdin) {
     available = thread->vm->poll_available_stdin(thread->vm->stdio_override_param);
   } else {
+    struct stat st;
+    if (!fstat(unix_fd, &st) && S_ISREG(st.st_mode)) {
+      off_t pos = lseek(unix_fd, 0, SEEK_CUR);
+      if (pos >= 0) {
+        off_t remaining = st.st_size > pos ? st.st_size - pos : 0;
+        return (stack_value){.i = remaining > INT_MAX ? INT_MAX : (s32)remaining};
+      }
+    }
     int err = ioctl(unix_fd, FIONREAD, &available);
     if (err < 0) {
       raise_vm_exception(thread, STR("java/io/IOException"), STR("Error getting available bytes"));

@@ -103,10 +103,27 @@ class BovineThread<Classes> {
     // Create a raw (unmanaged) pointer to a java/lang/String
     createString(str: string): number {
         const module = this.vm._module;
-        const malloced = module._malloc(2 * str.length);
-        const arr = new Uint8Array(module.HEAPU8.buffer, malloced, str.length);  // TODO check for null bytes
-        const result = new TextEncoder().encodeInto(str, arr);
-        const ptr = module._ffi_create_string(this.ptr, malloced, result.written);
+        // The JVM accepts modified UTF-8. Encode each UTF-16 code unit, including
+        // surrogate pairs and NUL, in at most three bytes.
+        const malloced = module._malloc(3 * str.length + 1);
+        maybeOutOfMemory(malloced);
+        const bytes = module.HEAPU8;
+        let end = malloced;
+        for (let i = 0; i < str.length; i++) {
+            const c = str.charCodeAt(i);
+            if (c > 0 && c < 0x80) {
+                bytes[end++] = c;
+            } else {
+                if (c < 0x800) {
+                    bytes[end++] = 0xc0 | (c >> 6);
+                } else {
+                    bytes[end++] = 0xe0 | (c >> 12);
+                    bytes[end++] = 0x80 | ((c >> 6) & 63);
+                }
+                bytes[end++] = 0x80 | (c & 63);
+            }
+        }
+        const ptr = module._ffi_create_string(this.ptr, malloced, end - malloced);
         module._free(malloced);
         this.throwThreadException();
         return ptr;
@@ -733,11 +750,16 @@ export class BovineVM<Classes> {
             const length = module._ffi_get_string_len(ptr);
             const coder = module._ffi_get_string_coder(ptr);
             enum Coder { STRING_CODER_LATIN1 = 0, STRING_CODER_UTF16 = 1 }
-            if (coder === Coder.STRING_CODER_LATIN1) {
-                return new TextDecoder('latin1').decode(new Uint8Array(module.HEAPU8.buffer, chars, length));
-            } else {
-                return new TextDecoder('utf-16').decode(new Uint8Array(module.HEAPU8.buffer, chars, length));
+            // Return JVM code units directly. TextDecoder('latin1') maps
+            // control characters through Windows-1252 and UTF-16 strips BOMs.
+            const units = coder === Coder.STRING_CODER_LATIN1
+                ? new Uint8Array(module.HEAPU8.buffer, chars, length)
+                : new Uint16Array(module.HEAPU8.buffer, chars, length / 2);
+            let result = "";
+            for (let i = 0; i < units.length; i += 8192) {
+                result += String.fromCharCode(...units.subarray(i, i + 8192));
             }
+            return result;
         }
 
         let handleIndex = module._make_js_handle(this.ptr, ptr);
