@@ -1,3 +1,11 @@
+## Browser JVM fork
+
+[Issue tracker and build steps](docs/issues.md) · [Javac and JShell playground](js/playground/README.md) · [JS bridge and benchmarks](js/test/README.md) · [Interpreter guide](docs/interpreter.md) · [Code generator tests](test/jit/README.md)
+
+This branch targets trusted Java and Clojure experiments in Web Workers.
+The VM, verifier and code generator are experimental. See the tracker for
+tested behaviour and outstanding work. The original project notes follow.
+
 A JVM for the web. Bring back the applet! /s
 
 **This project is not, in any way, affiliated with or endorsed by Oracle, Inc. or the OpenJDK project.**
@@ -69,10 +77,4 @@ clang-format -i test/**/*.cc test/**/*.h vm/**/*.c vm/**/*.h natives/**/*.h nati
 
 ### Overloaded Java functions
 
-When overloaded functions are compiled into JS, overloads with the same number of arguments will be disambiguated with a generated suffix. For example, if there is a function `f(double, double)` and `f(double, Object)`, then there will be generated functions `f_$D$D` and `f_$D$Ljava_lang_Object`. To be precise, all arguments are prefixed with a `$`, and class/interface names are prefixed with `$L`, while the package separator is replaced with an underscore. This can still generate some collisions; in this case, the function called is unspecified.
-
-Disambiguated constructors are called "<init>_$...". Yes, the syntax is gross.
-
-A function named `drop` is called `drop$` to avoid a collision with the `drop` function, which takes a handle and drops it from use (instead of automatic management).
-
-Variadic functions are not yet supported; the variadic argument is 
+The JS bridge selects compatible overloads by default. See the [overload guide](js/test/README.md#calling-overloaded-methods) for explicit signatures and ambiguous arguments. A Java method named `drop` is exposed as `drop$` because `drop()` releases a JS handle.
