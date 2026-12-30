@@ -93,6 +93,20 @@ thread, frame, instruction pointer, fuel, stack cursor and typed carriers.
 
 The browser runs the interpreter as Wasm. Emscripten builds can additionally
 enable the experimental method compiler with `-DBJVM_ENABLE_JIT=ON`.
+`makeVM({classpath: '/', jit: false})` disables compilation and entry into
+compiled code for that VM. The bridge sets the flag before creating the first
+thread. Each thread checks its own VM's flag before counting calls or using
+a cached entry. The default follows the build setting. To switch during a
+session, call `vm.setJitEnabled(enabled)`. The current frame continues as
+it was. Disabling bypasses cached methods and pauses warmup. Re-enabling
+allows reuse of those methods on the next entry.
+
+The optional `jitLoopsOnly: true` creation policy scans each hot method once.
+It looks for a backward branch spanning primitive addition, subtraction,
+multiplication, division or remainder. An index increment alone does not
+qualify. This is a cheap filter for workloads with many small forwarding
+methods. It cannot prove how often a branch executes.
+
 `try_compiled_frame` only enters a fresh Java frame at PC zero. Suspension,
 single stepping and pending exceptions bypass compilation. On the 16th eligible
 entry the VM can compile an application method in an unnamed module. It skips

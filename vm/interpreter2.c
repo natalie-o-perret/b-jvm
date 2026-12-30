@@ -1839,11 +1839,34 @@ EMSCRIPTEN_KEEPALIVE u32 bjvm_jit_entries(void) { return jit_entries; }
 EMSCRIPTEN_KEEPALIVE u32 bjvm_jit_resumes(void) { return jit_resumes; }
 EMSCRIPTEN_KEEPALIVE u32 bjvm_jit_exceptions(void) { return jit_exceptions; }
 
+// A tiny wrapper often returns to the interpreter at its first invoke.
+// In the selective mode look for primitive arithmetic in a loop, rather
+// than compiling every iterator and forwarding method. This linear scan
+// runs once, before building the CFG. A plain index increment is not enough.
+static bool has_numeric_loop(const attribute_code *code) {
+  int arithmetic = -1;
+  for (int position = 0; position < code->insn_count; ++position) {
+    const bytecode_insn *op = code->code + position;
+    switch (op->kind) {
+    case insn_iadd: case insn_isub: case insn_imul: case insn_idiv: case insn_irem:
+    case insn_ladd: case insn_lsub: case insn_lmul: case insn_ldiv: case insn_lrem:
+    case insn_fadd: case insn_fsub: case insn_fmul: case insn_fdiv: case insn_frem:
+    case insn_dadd: case insn_dsub: case insn_dmul: case insn_ddiv: case insn_drem:
+      arithmetic = position;
+      break;
+    default: break;
+    }
+    if (op->kind >= insn_goto && op->kind <= insn_ifnull && arithmetic >= 0 && op->index <= (u32)arithmetic)
+      return true;
+  }
+  return false;
+}
+
 static jit_status try_compiled_frame(vm_thread *thread, stack_frame *frame) {
   cp_method *method = frame->method;
   // Never enter part-way through a method or while single stepping.
-  if (frame->is_async_suspended || frame->program_counter || thread->is_single_stepping ||
-      method->call_count < 0 || thread->current_exception)
+  if (thread->vm->jit_disabled || frame->is_async_suspended || frame->program_counter ||
+      thread->is_single_stepping || method->call_count < 0 || thread->current_exception)
     return JIT_RESUME;
 
   if (!method->jit_entry) {
@@ -1852,7 +1875,8 @@ static jit_status try_compiled_frame(vm_thread *thread, stack_frame *frame) {
     // Keep platform code and methods with entry/exit semantics interpreted.
     // A rejected method (including when CSP denies compilation) stays cold.
     if (!method->is_ctor && !method->is_clinit && !(method->access_flags & ACCESS_SYNCHRONIZED) &&
-        !is_builtin_class(method->my_class->name) && method->my_class->module && !method->my_class->module->named)
+        !is_builtin_class(method->my_class->name) && method->my_class->module && !method->my_class->module->named &&
+        (!thread->vm->jit_loops_only || (method->code && has_numeric_loop(method->code))))
       method->jit_entry = dumb_jit_compile(method, (dumb_jit_options){});
     if (!method->jit_entry) {
       method->call_count = -1;

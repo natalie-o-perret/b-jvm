@@ -83,6 +83,16 @@ its budget. Restarting either of the latter two methods at PC zero would
 duplicate a visible update. Finally, 12,288 compiled allocations exceed
 the default 64 MiB heap while keeping an array live in a local and an operand.
 
+With `jitLoopsOnly: true`, the bridge checks that the sieve enters compiled
+code and the equally warm increment method stays interpreted. Turning the
+JIT off bypasses the cached sieve too.
+
+The bridge also warms the same method in VMs created with `jit: false` and
+`jit: true`. Entry counts check the initial thread, a newly created thread
+and a sibling VM using the default. Calls to `vm.setJitEnabled(false)`
+and `vm.setJitEnabled(true)` verify that a live VM can bypass and reuse
+cached entries, and that an initially cold VM can start compiling.
+
 ## Adding a case
 
 * Use `export_expr` in `emit.c` to test a serializer feature. Give the

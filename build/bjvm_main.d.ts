@@ -129,6 +129,7 @@ declare class ErrnoError extends Error {
 interface WasmModule {
   _ffi_create_vm(_0: number, _1: number, _2: number, _3: number): number;
   _ffi_jdk_version(): number;
+  _ffi_set_jit_enabled(_0: number, _1: number, _2: number): void;
   _ffi_free_vm(_0: number): void;
   _ffi_create_thread(_0: number): number;
   _ffi_get_class(_0: number, _1: number): number;

@@ -69,6 +69,18 @@ Emscripten build. The default is off. After 16 entries the VM attempts to
 compile eligible application methods in unnamed modules. Constructors,
 class initialisers and synchronised methods stay in the interpreter.
 
+In a JIT build, `os.makeVM({classpath: '/'})` and
+`os.makeVM({classpath: '/', jit: true})` both allow compilation. Pass
+`jit: false` to start that VM in the interpreter. Call
+`vm.setJitEnabled(true)` or `vm.setJitEnabled(false)` to change the setting
+without restarting the session. It takes effect on subsequent method entries
+across all threads of that VM. Other VMs in the same worker keep their
+settings. An interpreter-only build always runs interpreted code.
+
+For code with many small functions, set `jitLoopsOnly: true` at VM
+creation to limit compilation to methods with primitive arithmetic inside
+a backwards branch. This policy survives switching the JIT off and on.
+
 Compiled code uses the interpreter's frame. It saves live references before
 calling an allocating helper and reloads them after collection. When a guard
 fails, the interpreter resumes at the saved instruction. Java exceptions

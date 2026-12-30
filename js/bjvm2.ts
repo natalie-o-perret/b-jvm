@@ -24,6 +24,10 @@ type VMOptions = {
     heapSize?: number;
     // Colon-separated class path (just like normal Java)
     classpath: string;
+    // Allow compiled frames on all threads of this VM (default true in JIT builds).
+    jit?: boolean;
+    // Restrict compilation to numeric loops. Fixed at VM creation.
+    jitLoopsOnly?: boolean;
     // Initial value of the preëmption frequency; can be changed later
     preemptionFrequencyUs?: number;
     // Additional natives to be callable from Java code, using javah naming conventions. See
@@ -642,6 +646,7 @@ function createClassImpl<Classes>(vm: BovineVM<Classes>, bjvm_classdesc_ptr: num
 }
 
 export class BovineVM<Classes> {
+    private readonly jitLoopsOnly: boolean;
     private closed = false;
     private outputDepth = 0;
     private callbacks: number[] = [];
@@ -696,6 +701,8 @@ export class BovineVM<Classes> {
             this.ptr = module._ffi_create_vm(classpath, heapSize,
                 this.callbacks[0]!, this.callbacks[1]!);
             if (!this.ptr) throw new Error(failure || "Failed to create VM");
+            this.jitLoopsOnly = options.jitLoopsOnly ?? false;
+            if (options.jit !== undefined || this.jitLoopsOnly) this.setJitEnabled(options.jit ?? true);
 
             this.scheduler = module._ffi_create_rr_scheduler(this.ptr);
             if (!this.scheduler) throw new Error("Failed to create scheduler");
@@ -713,6 +720,11 @@ export class BovineVM<Classes> {
         } finally {
             module._free(classpath);
         }
+    }
+
+    /** Apply to future method entries on all threads, preserving the current session. */
+    setJitEnabled(enabled: boolean): void {
+        this._module._ffi_set_jit_enabled(this.ptr, Number(enabled), Number(this.jitLoopsOnly));
     }
 
     setPreemptionFrequencyUs(us: number) {

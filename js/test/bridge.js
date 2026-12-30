@@ -169,6 +169,7 @@ async function checkDisposal(os, vm, Probe) {
     throws(() => thread.createString('x'), /disposed/);
     throws(() => vm.loadClass('BridgeProbe'), /disposed/);
     throws(() => vm.createThread(), /disposed/);
+    throws(() => vm.setJitEnabled(true), /disposed/);
     throws(() => stale.get(0), /disposed/);
     throws(() => Probe.plusOne(7), /disposed/);
     stale.drop();
@@ -202,16 +203,72 @@ async function checkDisposal(os, vm, Probe) {
 
     // Callback slots must be reusable across repeated create/dispose cycles.
     const length = os._module.wasmTable.length;
-    for (let i = 0; i < 3; ++i) {
-        const next = os.makeVM({classpath: '/'});
+    for (const jit of [false, true, undefined]) {
+        const next = os.makeVM({classpath: '/', jit});
         const Next = next.loadClass('BridgeProbe');
+        next.setJitEnabled(!jit);
         equal(await Next.plusOne(7), 8);
         next.dispose();
         equal(os._module.wasmTable.length, length);
     }
 }
 
-async function checkDeopt(vm, module, reference) {
+async function checkJitPolicy(os, warmed, expected) {
+    const module = os._module;
+    for (const jit of [false, true]) {
+        const peer = os.makeVM({classpath: '/', jit});
+        try {
+            const Probe = peer.loadClass('BridgeProbe');
+            for (let i = 0; i < 20; ++i) equal(await Probe.plusOne(i), i + 1);
+            // Both the original and a later thread must use this VM's policy.
+            for (const thread of [peer.getActiveThread(), peer.createThread()]) {
+                peer.setActiveThread(thread);
+                const before = module._bjvm_jit_entries();
+                equal(await Probe.plusOne(41), 42);
+                equal(module._bjvm_jit_entries() - before, Number(jit));
+            }
+            // Disabling an already compiled method must bypass its cached entry.
+            peer.setJitEnabled(false);
+            const before = module._bjvm_jit_entries();
+            equal(await Probe.plusOne(41), 42);
+            equal(module._bjvm_jit_entries(), before);
+            // A sibling created without the option must still use its compiled code.
+            equal(await warmed.localHandler(), expected);
+            equal(module._bjvm_jit_entries() - before, 1);
+            peer.setJitEnabled(true);
+            // A cold VM still needs warmup. A cached method can enter immediately.
+            if (!jit) for (let i = 0; i < 20; ++i) equal(await Probe.plusOne(i), i + 1);
+            const enabled = module._bjvm_jit_entries();
+            equal(await Probe.plusOne(41), 42);
+            equal(module._bjvm_jit_entries() - enabled, 1);
+        } finally {
+            peer.dispose();
+        }
+    }
+    const loops = os.makeVM({classpath: '/', jit: false, jitLoopsOnly: true});
+    try {
+        const Probe = loops.loadClass('BridgeProbe');
+        loops.setJitEnabled(true);
+        for (let i = 0; i < 20; ++i) {
+            equal(await Probe.plusOne(i), i + 1);
+            equal(await Probe.sumPrimesBelow(10), 17);
+        }
+        const before = module._bjvm_jit_entries();
+        equal(await Probe.plusOne(41), 42);
+        equal(module._bjvm_jit_entries(), before);
+        equal(await Probe.sumPrimesBelow(10), 17);
+        equal(module._bjvm_jit_entries() - before, 1);
+        loops.setJitEnabled(false);
+        equal(await Probe.sumPrimesBelow(10), 17);
+        equal(module._bjvm_jit_entries() - before, 1);
+    } finally {
+        loops.dispose();
+    }
+    console.log('Passed per-VM JIT settings across sibling VMs and threads');
+}
+
+async function checkDeopt(vm, os, reference) {
+    const module = os._module;
     if (!module._bjvm_jit_entries) throw new Error('--jit needs -DBJVM_ENABLE_JIT=ON');
     const Deopt = vm.loadClass('DeoptProbe');
     await Deopt.warm();
@@ -234,6 +291,7 @@ async function checkDeopt(vm, module, reference) {
     equal(await Deopt.stress(count), count);
     equal(module._bjvm_jit_entries() - before, count);
     console.log(`Passed ${reference.length} compiled frame checks against Java and ${count} JIT allocations`);
+    await checkJitPolicy(os, Deopt, reference[15]);
 }
 
 self.onmessage = async ({data}) => {
@@ -271,7 +329,7 @@ self.onmessage = async ({data}) => {
             equal(await vm.loadClass('ModuleProbe').run(), true);
             console.log('Passed module access and layer checks');
         }
-        if (data.jitReference) await checkDeopt(vm, os._module, data.jitReference);
+        if (data.jitReference) await checkDeopt(vm, os, data.jitReference);
         for (const release of data.releases) {
             equal(await vm.loadClass('Release' + release).sum(), release + 1);
         }

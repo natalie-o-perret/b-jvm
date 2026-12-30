@@ -496,6 +496,11 @@ typedef struct vm {
   bool vm_initialized;
   bool startup_failed;
   bool module_system_ready;
+#if BJVM_ENABLE_JIT && defined(EMSCRIPTEN)
+  // Zero-initialised VMs use the build default. Applies to every thread.
+  bool jit_disabled;
+  bool jit_loops_only;
+#endif
   void *scheduler; // rr_scheduler or null
   void *debugger;  // standard_debugger or null
 } vm;
