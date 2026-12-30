@@ -3,7 +3,21 @@
 #include <natives-dsl.h>
 #include <sys/time.h>
 
-DECLARE_NATIVE("java/lang/ref", Finalizer, isFinalizationEnabled, "()Z") { return (stack_value){.i = 0}; }
+DECLARE_NATIVE("java/lang/ref", Finalizer, isFinalizationEnabled, "()Z") {
+  return (stack_value){.i = BJVM_ENABLE_FINALIZATION};
+}
+
+// JDK bookkeeping hook. The Java Finalizer thread has already invoked finalize().
+DECLARE_NATIVE("java/lang/ref", Finalizer, reportComplete, "(Ljava/lang/Object;)V") { return value_null(); }
+
+DECLARE_NATIVE("java/lang/ref", Reference, hasReferencePendingList, "()Z") {
+  return (stack_value){.i = thread->vm->reference_pending_list != nullptr};
+}
+
+DECLARE_NATIVE("java/lang/ref", PhantomReference, refersTo0, "(Ljava/lang/Object;)Z") {
+  struct native_Reference *ref = (void *)obj->obj;
+  return (stack_value){.i = ref->referent == args[0].handle->obj};
+}
 
 DECLARE_NATIVE("java/lang/ref", Reference, refersTo0, "(Ljava/lang/Object;)Z") {
   DCHECK(argc == 1);

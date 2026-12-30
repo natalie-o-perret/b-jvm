@@ -90,6 +90,7 @@ classdesc *get_or_create_array_classdesc(vm_thread *thread, classdesc *classdesc
       classdesc->array_type = ordinary_array_classdesc(thread, classdesc);
     }
     classdesc->array_type->classloader = classdesc->classloader;
+    classdesc->array_type->module = classdesc->module;
   }
   return classdesc->array_type;
 }

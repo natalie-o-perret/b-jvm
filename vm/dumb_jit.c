@@ -4,6 +4,7 @@
 // structure is done using the "Stackifier" algorithm. Inlining is not yet implemented.
 
 #include "dumb_jit.h"
+#include "jit_order.h"
 
 #include <analysis.h>
 #include <arrays.h>
@@ -59,20 +60,13 @@ wasm_function *finalize_function_builder(function_builder *builder, const char *
 }
 
 typedef struct {
-  int start, end;
-} loop_range_t;
-
-typedef struct {
   // these future blocks requested a wasm block to begin here, so that
   // forward edges can be implemented with a br or br_if
   int *requested;
 } bb_creations_t;
 
 typedef struct method_jit_ctx_s {
-  // new order -> block index
-  int *topo_to_block;
-  // block index -> new order
-  int *block_to_topo;
+  jit_order order;
   // Mapping from topological # to the blocks (also in topo #) which requested that a block begin here.
   bb_creations_t *creations;
   // Mapping from topological block index to a loop bjvm_wasm_expression such
@@ -86,53 +80,34 @@ typedef struct method_jit_ctx_s {
   wasm_module *module;
   int curr_pc; // program counter
   int curr_sd; // stack depth
-  bool frame_requested;
-  int frame_local;
+  bool requires_interpreter;
 
   expression *building; // emit(...) puts expressions here
-  pc_to_oop_count *pc_to_oops;
   code_analysis *analysis;
 
-  int *stack_to_local; // maps (stack_i << 2 | type) -> WASM local, or -1 if not yet available
-  int *local_to_local; // maps (local_i << 2 | type) -> WASM local, or -1 if not yet available
+  // Slot and numeric type map to a Wasm local or -1 if not yet allocated.
+  int *stack_to_local;
+  int *local_to_local;
 
-  // Now implementation stuffs
-  int current_block_i;
   int topo_i;
-  int loop_depth;
-  // For each block in topological indexing, the number of loops that contain it.
-  int *loop_depths;
-  int *visited, *incoming_count;
   int blockc;
-
-  cp_method *method;
 } method_jit_ctx;
 
 static _Thread_local method_jit_ctx *ctx; // current ctx
 
 static wasm_value_type to_wasm_type(type_kind result) {
-  switch (result) {
-  case TYPE_KIND_BYTE:
-  case TYPE_KIND_BOOLEAN:
-  case TYPE_KIND_CHAR:
-  case TYPE_KIND_SHORT:
-  case TYPE_KIND_INT:
-  case TYPE_KIND_REFERENCE:
-    return WASM_TYPE_KIND_INT32;
-  case TYPE_KIND_FLOAT:
-    return WASM_TYPE_KIND_FLOAT32;
-  case TYPE_KIND_DOUBLE:
-    return WASM_TYPE_KIND_FLOAT64;
-  case TYPE_KIND_LONG:
-    return WASM_TYPE_KIND_INT64;
-  case TYPE_KIND_VOID:
-    return WASM_TYPE_KIND_VOID;
-  }
-  UNREACHABLE();
+  return wasm_get_basic_type(jvm_type_to_wasm(result));
+}
+
+// Wasm numeric type opcodes are 0x7c..0x7f. Only the low two bits
+// belong in a four-entry slot map.
+static int slot_index(int index, wasm_value_type type) {
+  DCHECK(index >= 0 && type >= WASM_TYPE_KIND_FLOAT64 && type <= WASM_TYPE_KIND_INT32);
+  return (index << 2) | (type & 3);
 }
 
 static int _get_local_slot(int local_i, wasm_value_type type) {
-  int i = local_i << 2 | type;
+  int i = slot_index(local_i, type);
   if (ctx->local_to_local[i] == -1) {
     ctx->local_to_local[i] = fb_new_local(&ctx->fb, type);
   }
@@ -140,7 +115,7 @@ static int _get_local_slot(int local_i, wasm_value_type type) {
 }
 
 static int _get_stack_slot(int stack_i, wasm_value_type type) {
-  int i = stack_i << 2 | type;
+  int i = slot_index(stack_i, type);
   if (ctx->stack_to_local[i] == -1) {
     ctx->stack_to_local[i] = fb_new_local(&ctx->fb, type);
   }
@@ -151,177 +126,107 @@ static wasm_value_type type_at(int slot) {
   return to_wasm_type(ctx->analysis->stack_states[ctx->curr_pc]->entries[slot]);
 }
 
-static int get_frame_local() {
-  if (!ctx->frame_requested) {
-    ctx->frame_requested = true;
-    ctx->frame_local = fb_new_local(&ctx->fb, WASM_TYPE_KIND_INT32);
-  }
-  return ctx->frame_local;
-}
-
-static expression get_frame() { return wasm_local_get(ctx->module, get_frame_local(), wasm_int32()); }
-
 static expression get_local(int local_i) {
-  wasm_value_type type = type_at(local_i + ctx->method->code->max_stack);
+  wasm_value_type type = type_at(local_i + ctx->curr_sd);
   int slot = _get_local_slot(local_i, type);
   return wasm_local_get(ctx->module, slot, (wasm_type){.val = type});
 }
 
-[[maybe_unused]] static wasm_store_op_kind simple_store_op(wasm_value_type ty) {
-  switch (ty) {
-  default:
-  case WASM_TYPE_KIND_VOID:
-    UNREACHABLE();
-  case WASM_TYPE_KIND_FLOAT64:
-    return WASM_OP_KIND_F64_STORE;
-  case WASM_TYPE_KIND_FLOAT32:
-    return WASM_OP_KIND_F32_STORE;
-  case WASM_TYPE_KIND_INT64:
-    return WASM_OP_KIND_I64_STORE;
-  case WASM_TYPE_KIND_INT32:
-    return WASM_OP_KIND_I32_STORE;
-  }
-  return 0;
-}
-
+// Side exits need an interpreter-frame handoff and GC root map. Until
+// those exist, reject compilation before publishing any code. Returning a
+// placeholder keeps the surrounding expression builder valid until then.
 static expression deopt() {
-  // We need to construct an equivalent frame in place, then side-exit to the interpreter.
-  stack_frame dummy;
-  dummy.kind = FRAME_KIND_INTERPRETER;
-  dummy.is_async_suspended = false;
-  dummy.method = ctx->method;
-  s32 locals = dummy.num_locals = ctx->method->code->max_locals;
-  s32 max_stack = dummy.max_stack = ctx->method->code->max_stack;
-  dummy.program_counter = ctx->curr_pc;
-
-  // Tantamount to performing two i64 stores, beginning at the frame base
-  expression *exprs = nullptr;
-  s64 part1, part2;
-  memcpy(&part1, &dummy, sizeof(s64));
-  memcpy(&part2, ((char *)&dummy) + sizeof(s64), sizeof(s64));
-
-  arrput(exprs, wasm_store(ctx->module, WASM_OP_KIND_I64_STORE, get_frame(), wasm_i64_const(ctx->module, part1), 0, 0));
-  arrput(exprs, wasm_store(ctx->module, WASM_OP_KIND_I64_STORE, get_frame(), wasm_i64_const(ctx->module, part2), 0, 8));
-
-  // Now perform a store to (get_frame() - locals + i) for each live local variable i
-  for (int local_i = 0; local_i < locals; ++local_i) {
-    wasm_value_type ty = type_at(local_i + max_stack);
-    if (ty == WASM_TYPE_KIND_VOID)
-      continue;
-    int slot = _get_local_slot(local_i, ty);
-    expression value = get_local(slot);
-
-    arrput(exprs, wasm_store(ctx->module, WASM_OP_KIND_I32_STORE, get_frame(), value, 0, -8 * (locals - local_i)));
-  }
-
-  return nullptr;
+  ctx->requires_interpreter = true;
+  return wasm_unreachable(ctx->module);
 }
 
 static expression get_stack_slot_of_type(int stack_i, wasm_value_type tk) {
-  [[maybe_unused]] int slot = _get_stack_slot(stack_i, tk);
-  return nullptr;
+  return wasm_local_get(ctx->module, _get_stack_slot(stack_i, tk), (wasm_type){.val = tk});
 }
 
 static expression get_stack(int stack_i) {
   wasm_value_type type = type_at(stack_i);
-  int slot = _get_stack_slot(stack_i, type);
-  return wasm_local_get(ctx->module, slot, (wasm_type){.val = type});
+  return get_stack_slot_of_type(stack_i, type);
 }
 
 static expression get_stack_assert(int stack_i, wasm_value_type expected) {
   wasm_value_type type = type_at(stack_i);
   CHECK(type == expected);
-  int slot = _get_stack_slot(stack_i, type);
-  return wasm_local_get(ctx->module, slot, (wasm_type){.val = type});
+  return get_stack_slot_of_type(stack_i, type);
 }
 
-static expression npe_and_exit() { return nullptr; }
+static expression npe_and_exit() { return deopt(); }
 
-static expression if_exception_exit() { return nullptr; }
+static expression if_exception_exit() { return deopt(); }
 
 static expression get_descriptor(expression object) {
   return wasm_load(ctx->module, WASM_OP_KIND_I32_LOAD, object, 2, offsetof(obj_header, descriptor));
 }
 
-static expression set_stack(int stack_i, expression value, wasm_value_type type) { return nullptr; }
+static expression set_stack(int stack_i, expression value, wasm_value_type type) {
+  return wasm_local_set(ctx->module, _get_stack_slot(stack_i, type), value);
+}
 
-static expression set_local(int local_i, expression value, wasm_value_type type) { return nullptr; }
+static expression set_local(int local_i, expression value, wasm_value_type type) {
+  return wasm_local_set(ctx->module, _get_local_slot(local_i, type), value);
+}
 
 static void emit(expression expr) { arrput(ctx->building, expr); }
 
 static expression thread_param() { return wasm_local_get(ctx->module, 0, wasm_int32()); }
 
-[[maybe_unused]] static expression set_pc() {
-  return nullptr;
-  /*
-  return wasm_store(ctx->module, WASM_OP_KIND_I32_STORE, get_frame(),
-    wasm_i32_const(ctx->module, ctx->curr_pc), 2, offsetof(stack_frame, compiled) + offsetof(compiled_frame, pc));*/
-}
+static expression spill_oops(int max_stack_i) { return deopt(); }
 
-static expression spill_or_reload_oops(int max_stack_i, bool is_reload) {
-#if 0
-  int spill_i = 0;
-  compressed_bitset bs = ctx->analysis->insn_index_to_references[ctx->curr_pc];
-  int *vec = nullptr;
-  list_compressed_bitset_bits(bs, &vec);
-  expression *exprs = nullptr;
-  if (!is_reload)
-    arrput(exprs, set_pc());
-  for (int i = 0; i < arrlen(vec); ++i) {
-    int stack_i = vec[i];
-    if (stack_i >= max_stack_i && stack_i < ctx->curr_sd)
-      continue;
-    int offs = 0; // offsetof(stack_frame, compiled) + offsetof(compiled_frame, oops);
-    offs += (int)(spill_i * sizeof(void *));
-    if (is_reload) {
-      expression value = wasm_load(ctx->module, WASM_OP_KIND_I32_LOAD, get_frame(), 2, offs);
-      arrput(exprs, set_stack(stack_i, value, WASM_TYPE_KIND_INT32));
-    } else {
-      expression value = get_stack(stack_i);
-      arrput(exprs, wasm_store(ctx->module, WASM_OP_KIND_I32_STORE, get_frame(), value, 2, offs));
-    }
-  }
-  expression block = nullptr;
-  DCHECK(exprs);
-  block = wasm_block(ctx->module, exprs, arrlen(exprs), wasm_void(), false);
-  arrfree(vec);
-  ctx->pc_to_oops->count[ctx->curr_pc] = spill_i;
-  return block;
-#endif
-  return nullptr;
-}
-
-static expression spill_oops(int max_stack_i) { return spill_or_reload_oops(max_stack_i, false); }
-
-static expression reload_oops(int max_stack_i) { return spill_or_reload_oops(max_stack_i, true); }
+static expression reload_oops(int max_stack_i) { return deopt(); }
 
 static expression load_jit_entry(expression method) {
   return wasm_load(ctx->module, WASM_OP_KIND_I32_LOAD, method, 0, offsetof(cp_method, jit_entry));
 }
 
 // Import the given function with the given signature. The function must be exported, with EMSCRIPTEN_KEEPALIVE.
-static expression upcall_impl([[maybe_unused]] void *fn, const char *fn_name, const char *sig, expression *args) {
-  DCHECK(fn != nullptr);
+static expression upcall_impl(const char *fn_name, const char *sig, expression *args, int count) {
   wasm_function *f = wasm_import_runtime_function_impl(ctx->module, fn_name, sig);
-  return wasm_call(ctx->module, f, args, arrlen(args));
+  DCHECK(strlen(sig) == (size_t)count + 1);
+  return wasm_call(ctx->module, f, args, count);
 }
 
-#define upcall(fn, sig, args) upcall_impl(&fn, #fn, sig, args)
+// sizeof verifies the symbol is declared without taking a runtime address.
+// Imports are resolved by export name when the generated module is loaded.
+#define upcall(fn, sig, args) ((void)sizeof(&fn), upcall_impl(#fn, sig, args, sizeof(args) / sizeof(*args)))
 
-static u32 get_method_func_type(cp_method *method) { return 0; }
+static wasm_value_type *method_params(cp_method *method) {
+  wasm_value_type *params_list = nullptr;
+  arrput(params_list, WASM_TYPE_KIND_INT32);
+  arrput(params_list, WASM_TYPE_KIND_INT32);
+  if (!(method->access_flags & ACCESS_STATIC)) { // this
+    arrput(params_list, WASM_TYPE_KIND_INT32);
+  }
+  for (int i = 0; i < method->descriptor->args_count; ++i) {
+    arrput(params_list, to_wasm_type(method->descriptor->args[i].repr_kind));
+  }
+  CHECK(arrlen(params_list) == method_argc(method) + 2 /* thread, method */);
+  return params_list;
+}
+
+static u32 get_method_func_type(cp_method *method) {
+  wasm_value_type *params = method_params(method);
+  wasm_type inputs = tuple_from_array(ctx->module, params);
+  arrfree(params);
+  return register_function_type(ctx->module, inputs, jvm_type_to_wasm(method->descriptor->return_type.repr_kind));
+}
 
 static expression branch_target(int pc) {
   // Iterate over blocks to find the block with the correct start pc.
   int block_i = 0;
   for (int i = 0; i < ctx->blockc; ++i) {
     if (ctx->analysis->blocks[i].start_index == pc) {
-      block_i = ctx->block_to_topo[i];
+      block_i = ctx->order.block_to_topo[i];
       goto found;
     }
   }
   UNREACHABLE();
 found:
-  if (pc <= ctx->curr_pc) {
+  if (block_i <= ctx->topo_i) {
     // Look for a loop header so we can jump backwards
     expression loop = ctx->loop_headers[block_i];
     CHECK(loop);
@@ -358,8 +263,10 @@ static void lower_monomorphic_call(const bytecode_insn *insn) {
   DCHECK(is_monomorphic_vtable || is_invokespecial || is_invokestatic);
 
   // For this instruction, we have to de-opt if the observed class descriptor is different from the IC descriptor.
-  classdesc *ic = insn->ic;
-  cp_method *method = insn->ic2;
+  // The interpreter caches the method in ic. Only a guarded virtual
+  // call has a receiver class in ic2, which can be null on static calls.
+  classdesc *ic = insn->ic2;
+  cp_method *method = insn->ic;
   int argc = method_argc(method);
 
   expression if_null_then_npe = nullptr;
@@ -448,7 +355,7 @@ static void lower_vtable_call(const bytecode_insn *insn) {
 }
 
 EMSCRIPTEN_KEEPALIVE
-static cp_method *wasm_runtime_itable_lookup(vm_thread *thread, object target, classdesc *iface, size_t itable_i,
+cp_method *wasm_runtime_itable_lookup(vm_thread *thread, object target, classdesc *iface, size_t itable_i,
                                              cp_method *reference) {
   DCHECK(target && iface);
   cp_method *method = itable_lookup(target->descriptor, iface, itable_i);
@@ -522,27 +429,28 @@ static void lower_invokecallsite(const bytecode_insn *insn) {
     args[args_i++] = thread_param();
     args[args_i++] = method_const;
     args[args_i++] = get_mh;
-    for (int i = 0; i < insn->args; ++i) {
-      args[args_i++] = get_stack(ctx->curr_sd - insn->args + i);
-    }
+    // The cached arity includes the MethodHandle inserted above.
+    int first = ctx->curr_sd - insn->args + 1;
+    for (int i = first; i < ctx->curr_sd; ++i)
+      args[args_i++] = get_stack(i);
 
-    emit(spill_oops(ctx->curr_sd - insn->args));
-    expression do_call = wasm_call_indirect(ctx->module, 0, load_jit_entry(method_const), args, insn->args + 3,
+    emit(spill_oops(first));
+    expression do_call = wasm_call_indirect(ctx->module, 0, load_jit_entry(method_const), args, args_i,
                                             get_method_func_type(invoke));
     if (returns) {
       wasm_value_type tk = to_wasm_type(invoke->descriptor->return_type.repr_kind);
-      set_stack(ctx->curr_sd - insn->args, do_call, tk);
+      do_call = set_stack(first, do_call, tk);
     }
     emit(do_call);
     emit(if_exception_exit());
-    emit(reload_oops(ctx->curr_sd - insn->args));
+    emit(reload_oops(first));
   } else {
-    UNREACHABLE();
+    emit(deopt());
   }
 }
 
 EMSCRIPTEN_KEEPALIVE
-static object wasm_runtime_allocate_object(vm_thread *thread, classdesc *cd) {
+object wasm_runtime_allocate_object(vm_thread *thread, classdesc *cd) {
   return AllocateObject(thread, cd, cd->instance_bytes);
 }
 
@@ -559,7 +467,7 @@ static void lower_new_resolved(const bytecode_insn *insn) {
 }
 
 EMSCRIPTEN_KEEPALIVE
-static bool wasm_runtime_instanceof(object o, classdesc *cd) { return o != nullptr && instanceof(o->descriptor, cd); }
+bool wasm_runtime_instanceof(object o, classdesc *cd) { return o != nullptr && instanceof(o->descriptor, cd); }
 
 static void lower_instanceof_resolved(const bytecode_insn *insn) {
   DCHECK(insn->kind == insn_instanceof_resolved); // instanceof(obj->descriptor, insn->classdesc)
@@ -571,7 +479,7 @@ static void lower_instanceof_resolved(const bytecode_insn *insn) {
 }
 
 EMSCRIPTEN_KEEPALIVE
-static float wasm_runtime_frem(float a, float b) { return fmodf(a, b); }
+float wasm_runtime_frem(float a, float b) { return fmodf(a, b); }
 
 static void lower_frem(const bytecode_insn *insn) {
   DCHECK(insn->kind == insn_frem);
@@ -582,17 +490,20 @@ static void lower_frem(const bytecode_insn *insn) {
   emit(set_stack(ctx->curr_sd - 2, call, WASM_TYPE_KIND_FLOAT32));
 }
 
+EMSCRIPTEN_KEEPALIVE
+double wasm_runtime_drem(double a, double b) { return fmod(a, b); }
+
 static void lower_drem(const bytecode_insn *insn) {
   DCHECK(insn->kind == insn_drem);
   expression right = get_stack_assert(ctx->curr_sd - 1, WASM_TYPE_KIND_FLOAT64);
   expression left = get_stack_assert(ctx->curr_sd - 2, WASM_TYPE_KIND_FLOAT64);
   expression args[2] = {left, right};
-  expression call = upcall(wasm_runtime_frem, "ddd", args);
+  expression call = upcall(wasm_runtime_drem, "ddd", args);
   emit(set_stack(ctx->curr_sd - 2, call, WASM_TYPE_KIND_FLOAT64));
 }
 
 EMSCRIPTEN_KEEPALIVE
-static void wasm_runtime_throw_div0(vm_thread *thread) { raise_div0_arithmetic_exception(thread); }
+void wasm_runtime_throw_div0(vm_thread *thread) { raise_div0_arithmetic_exception(thread); }
 
 static void lower_integral_div_rem(const bytecode_insn *insn) {
   bool is_div = insn->kind == insn_ldiv || insn->kind == insn_idiv;
@@ -608,11 +519,14 @@ static void lower_integral_div_rem(const bytecode_insn *insn) {
   expression div0_args[1] = {thread_param()};
   expression div0_steps[3] = {spill_oops(0), upcall(wasm_runtime_throw_div0, "vi", div0_args), do_exit()};
   expression div0 = wasm_block(ctx->module, div0_steps, 3, wasm_void(), false);
-  expression if_zero_div0 =
-      wasm_if_else(ctx->module, wasm_binop(ctx->module, WASM_OP_KIND_I32_EQ, right, wasm_i32_const(ctx->module, 0)),
-                   div0, nullptr, wasm_void());
-
   wasm_binary_op_kind eq = is_long ? WASM_OP_KIND_I64_EQ : WASM_OP_KIND_I32_EQ;
+  expression zero = is_long ? wasm_i64_const(ctx->module, 0) : wasm_i32_const(ctx->module, 0);
+  emit(wasm_if_else(ctx->module, wasm_binop(ctx->module, eq, right, zero), div0, nullptr, wasm_void()));
+  if (!is_div) {
+    wasm_binary_op_kind rem = is_long ? WASM_OP_KIND_I64_REM_S : WASM_OP_KIND_I32_REM_S;
+    emit(set_stack(ctx->curr_sd - 2, wasm_binop(ctx->module, rem, left, right), type));
+    return;
+  }
   expression denom_is_neg1 =
       wasm_binop(ctx->module, eq, right, is_long ? wasm_i64_const(ctx->module, -1) : wasm_i32_const(ctx->module, -1));
   expression negate_numerator =
@@ -623,7 +537,6 @@ static void lower_integral_div_rem(const bytecode_insn *insn) {
       wasm_if_else(ctx->module, denom_is_neg1, negate_numerator, do_div, is_long ? wasm_int64() : wasm_int32());
   division = set_stack(ctx->curr_sd - 2, division, type);
 
-  emit(if_zero_div0);
   emit(division);
 }
 
@@ -747,7 +660,7 @@ static void lower_arraylength(const bytecode_insn *insn) {
 }
 
 EMSCRIPTEN_KEEPALIVE
-static void wasm_runtime_array_oob(vm_thread *thread, int index, int length) {
+void wasm_runtime_array_oob(vm_thread *thread, int index, int length) {
   raise_array_index_oob_exception(thread, index, length);
 }
 
@@ -838,74 +751,47 @@ static void lower_array_load_store(const bytecode_insn *insn) {
     load = set_stack(ctx->curr_sd - 2, load, to_wasm_type(data_type));
     emit(load);
   } else {
-    expression value = get_stack_assert(ctx->curr_sd - 3, to_wasm_type(data_type));
+    expression value = get_stack_assert(ctx->curr_sd - 1, to_wasm_type(data_type));
     // TODO ArrayStoreException
     emit(wasm_store(ctx->module, store_op, addr, value, 0, kArrayDataOffset));
   }
 }
 
-static void lower_fused_compare(const bytecode_insn *insn) {
-  // fcmpg(a, b): a > b ? 1 : (a < b ? -1 : (a == b ? 0 : 1))
-  // fcmpl(a, b): a > b ? 1 : (a < b ? -1 : (a == b ? 0 : -1))
-  // Hence fcmpg returns 1 on NaN and fcmpl returns -1 on NaN.
-  // For float compares we need to decide 1. which comparison to use and 2. whether to flip the branches, because
-  // !(a >= b) is not equivalent to a < b in the presence of NaNs.
-
-  bool fp_compare =
-      insn->kind == insn_fcmpg || insn->kind == insn_fcmpl || insn->kind == insn_dcmpg || insn->kind == insn_dcmpl;
-  DCHECK(fp_compare || insn->kind == insn_lcmp);
-
-  const bytecode_insn *branch = insn + 1;
-  CHECK(branch->kind == insn_iflt || branch->kind == insn_ifge || branch->kind == insn_ifgt ||
-        branch->kind == insn_ifle || branch->kind == insn_ifeq || branch->kind == insn_ifne);
-
-  bool taken_a_lt_b = branch->kind == insn_iflt || branch->kind == insn_ifle || branch->kind == insn_ifeq;
-  bool taken_a_eq_b = branch->kind == insn_ifeq || branch->kind == insn_ifge || branch->kind == insn_ifle;
-  bool taken_a_gt_b = branch->kind == insn_ifgt || branch->kind == insn_ifge || branch->kind == insn_ifne;
-  bool taken_unordered = (branch->kind == insn_fcmpg || branch->kind == insn_dcmpg) ? taken_a_gt_b : taken_a_lt_b;
-
-  // Based on this table we can then select the right operation and branch ordering. Because all comparisons are false
-  // when at least one operand is NaN, the branches have to be flipped iff taken_unordered is true.
-  if (taken_unordered) { // swap to account for the branches which will be flipped
-    int tmp = taken_a_lt_b;
-    taken_a_lt_b = taken_a_gt_b;
-    taken_a_gt_b = tmp;
+// A compare is a standalone bytecode. Its result need not feed an if,
+// and the next instruction may even be in another basic block. The default
+// comparison result handles NaN, for which both comparisons are false.
+static void lower_compare(const bytecode_insn *insn) {
+  bool less_on_nan = insn->kind == insn_fcmpl || insn->kind == insn_dcmpl;
+  wasm_binary_op_kind eq, ordered;
+  switch (insn->kind) {
+  case insn_fcmpg:
+  case insn_fcmpl:
+    eq = WASM_OP_KIND_F32_EQ;
+    ordered = less_on_nan ? WASM_OP_KIND_F32_GT : WASM_OP_KIND_F32_LT;
+    break;
+  case insn_dcmpg:
+  case insn_dcmpl:
+    eq = WASM_OP_KIND_F64_EQ;
+    ordered = less_on_nan ? WASM_OP_KIND_F64_GT : WASM_OP_KIND_F64_LT;
+    break;
+  default:
+    DCHECK(insn->kind == insn_lcmp);
+    eq = WASM_OP_KIND_I64_EQ;
+    ordered = WASM_OP_KIND_I64_LT_S;
+    break;
   }
-
-  wasm_binary_op_kind op;
-  if (taken_a_lt_b && taken_a_eq_b) { // we'll adjust f32 compares to f64 compares
-    op = fp_compare ? WASM_OP_KIND_F32_LE : WASM_OP_KIND_I64_LE_S;
-  } else if (taken_a_lt_b && !taken_a_eq_b) {
-    op = fp_compare ? WASM_OP_KIND_F32_LT : WASM_OP_KIND_I64_LT_S;
-  } else if (taken_a_gt_b && taken_a_eq_b) {
-    op = fp_compare ? WASM_OP_KIND_F32_GE : WASM_OP_KIND_I64_GE_S;
-  } else if (taken_a_gt_b && !taken_a_eq_b) {
-    op = fp_compare ? WASM_OP_KIND_F32_GT : WASM_OP_KIND_I64_GT_S;
-  } else if (taken_a_eq_b) {
-    op = fp_compare ? WASM_OP_KIND_F32_EQ : WASM_OP_KIND_I64_EQ;
-  } else {
-    op = fp_compare ? WASM_OP_KIND_F32_NE : WASM_OP_KIND_I64_NE;
-  }
-
-  if (fp_compare && (insn->kind == insn_dcmpg || insn->kind == insn_dcmpl)) {
-    // Adjust the operation to use f64 instead of f32
-    op += WASM_OP_KIND_F64_EQ - WASM_OP_KIND_F32_EQ;
-  }
-
-  expression cmp = wasm_binop(ctx->module, op, get_stack(ctx->curr_sd - 2), get_stack(ctx->curr_sd - 1));
-  expression taken = branch_target(insn->index);
-  expression not_taken = branch_target(ctx->curr_pc + 2);
-  if (taken_unordered) {
-    expression tmp = taken;
-    taken = not_taken;
-    not_taken = tmp;
-  }
-  emit(wasm_br(ctx->module, cmp, taken));
-  emit(wasm_br(ctx->module, nullptr, not_taken));
+  wasm_module *m = ctx->module;
+  expression a = get_stack(ctx->curr_sd - 2);
+  expression b = get_stack(ctx->curr_sd - 1);
+  int fallback = less_on_nan ? -1 : 1;
+  expression unequal = wasm_select(m, wasm_binop(m, ordered, a, b), wasm_i32_const(m, -fallback),
+                                    wasm_i32_const(m, fallback));
+  expression cmp = wasm_select(m, wasm_binop(m, eq, a, b), wasm_i32_const(m, 0), unequal);
+  emit(set_stack(ctx->curr_sd - 2, cmp, WASM_TYPE_KIND_INT32));
 }
 
 EMSCRIPTEN_KEEPALIVE
-static bool wasm_runtime_checkcast(vm_thread *thread, object o, classdesc *cd) {
+bool wasm_runtime_checkcast(vm_thread *thread, object o, classdesc *cd) {
   if (o == nullptr || instanceof(o->descriptor, cd))
     return false;
   raise_class_cast_exception(thread, o->descriptor, cd);
@@ -941,6 +827,8 @@ static int lower_ldc(const bytecode_insn *insn) {
     load_class = wasm_load(ctx->module, WASM_OP_KIND_I32_LOAD, load_class, 0, 0);
     load_class = set_stack(ctx->curr_sd, load_class, WASM_TYPE_KIND_INT32);
     emit(load_class);
+  } else {
+    return -1;
   }
   return 0;
 }
@@ -980,42 +868,41 @@ static void lower_return(const bytecode_insn *insn) {
   }
 }
 
-static void lower_athrow(const bytecode_insn *insn) {
-  DCHECK(insn->kind == insn_athrow);
-  expression exception = get_stack(ctx->curr_sd - 1);
-  // Store to thread->current_exception
-  expression store_exception = wasm_store(ctx->module, WASM_OP_KIND_I32_STORE, thread_param(), exception, 0,
-                                          offsetof(vm_thread, current_exception));
-  emit(store_exception);
-}
-
 static void lower_stack_manipulation(const bytecode_insn *insn) {
   int sd = ctx->curr_sd;
-  switch (insn->kind) {
-  case insn_dup:
-    //   A    B   ->    A    B    B
-    // sp-2 sp-1  ->  sp-2 sp-1  sp
-    emit(set_stack(sd, get_stack(sd - 1), type_at(sd - 1)));
-    break;
-  case insn_dup2:
-    //   A    B   ->    A    B    A   B
-    // sp-2 sp-1  ->  sp-2 sp-1 sp  sp+1
-    emit(set_stack(sd, get_stack(sd - 2), type_at(sd - 2)));
-    emit(set_stack(sd + 1, get_stack(sd - 1), type_at(sd - 1)));
-    break;
-  case insn_dup_x1:
-    //   A    B   ->    B    A    B
-    // sp-2 sp-1  ->  sp-2 sp-1  sp
-    emit(set_stack(sd, get_stack(sd - 1), type_at(sd - 1)));
+  if (insn->kind == insn_pop || insn->kind == insn_pop2)
+    return; // the next stack summary already reflects the pop
+  if (insn->kind == insn_swap) {
+    wasm_value_type top = type_at(sd - 1);
+    int tmp = fb_new_local(&ctx->fb, top);
+    emit(wasm_local_set(ctx->module, tmp, get_stack(sd - 1)));
     emit(set_stack(sd - 1, get_stack(sd - 2), type_at(sd - 2)));
-    emit(set_stack(sd - 2, get_stack_slot_of_type(sd, type_at(sd - 1)), type_at(sd - 1)));
-    break;
-  case insn_dup_x2:
-    //   A    B    C  ->   C    A      B     C
-    // sp-3 sp-2 sp-1 -> sp-3 sp-2  sp-1  sp+1
-    break; //  TODO
-  default:
-    UNREACHABLE();
+    emit(set_stack(sd - 2, wasm_local_get(ctx->module, tmp, (wasm_type){.val = top}), top));
+    return;
+  }
+
+  // Analysis has already rewritten category-2 values to single slots.
+  // Save the duplicate at the top, move the intervening values right to
+  // left and copy the saved slots into the gap. This works for mixed types.
+  int copies = insn->kind == insn_dup2 || insn->kind == insn_dup2_x1 || insn->kind == insn_dup2_x2 ? 2 : 1;
+  int shift = 0;
+  if (insn->kind == insn_dup_x1 || insn->kind == insn_dup2_x1)
+    shift = 1;
+  if (insn->kind == insn_dup_x2 || insn->kind == insn_dup2_x2)
+    shift = 2;
+  for (int i = 0; i < copies; ++i) {
+    int from = sd - copies + i;
+    emit(set_stack(sd + i, get_stack(from), type_at(from)));
+  }
+  if (!shift)
+    return;
+  for (int i = 1; i <= shift; ++i) {
+    int from = sd - copies - i;
+    emit(set_stack(sd - i, get_stack(from), type_at(from)));
+  }
+  for (int i = 0; i < copies; ++i) {
+    wasm_value_type type = type_at(sd - copies + i);
+    emit(set_stack(sd - copies - shift + i, get_stack_slot_of_type(sd + i, type), type));
   }
 }
 
@@ -1025,42 +912,44 @@ static void lower_branch(const bytecode_insn *insn) {
     return;
   }
   wasm_binary_op_kind op;
-  bool lhs_zero = false;
+  bool compare_zero = false;
   switch (insn->kind) {
+  case insn_ifnull:
   case insn_ifeq:
-    lhs_zero = true;
+    compare_zero = true;
     [[fallthrough]];
   case insn_if_acmpeq:
   case insn_if_icmpeq:
     op = WASM_OP_KIND_I32_EQ;
     break;
+  case insn_ifnonnull:
   case insn_ifne:
-    lhs_zero = true;
+    compare_zero = true;
     [[fallthrough]];
   case insn_if_acmpne:
   case insn_if_icmpne:
     op = WASM_OP_KIND_I32_NE;
     break;
   case insn_iflt:
-    lhs_zero = true;
+    compare_zero = true;
     [[fallthrough]];
   case insn_if_icmplt:
     op = WASM_OP_KIND_I32_LT_S;
     break;
   case insn_ifge:
-    lhs_zero = true;
+    compare_zero = true;
     [[fallthrough]];
   case insn_if_icmpge:
     op = WASM_OP_KIND_I32_GE_S;
     break;
   case insn_ifgt:
-    lhs_zero = true;
+    compare_zero = true;
     [[fallthrough]];
   case insn_if_icmpgt:
     op = WASM_OP_KIND_I32_GT_S;
     break;
   case insn_ifle:
-    lhs_zero = true;
+    compare_zero = true;
     [[fallthrough]];
   case insn_if_icmple:
     op = WASM_OP_KIND_I32_LE_S;
@@ -1069,10 +958,9 @@ static void lower_branch(const bytecode_insn *insn) {
     UNREACHABLE();
   }
 
-  // Get top two ints from the stack
-  expression right = get_stack_assert(ctx->curr_sd - 1, WASM_TYPE_KIND_INT32);
-  expression left =
-      lhs_zero ? wasm_i32_const(ctx->module, 0) : get_stack_assert(ctx->curr_sd - 2, WASM_TYPE_KIND_INT32);
+  expression left = get_stack_assert(ctx->curr_sd - (compare_zero ? 1 : 2), WASM_TYPE_KIND_INT32);
+  expression right = compare_zero ? wasm_i32_const(ctx->module, 0)
+                                  : get_stack_assert(ctx->curr_sd - 1, WASM_TYPE_KIND_INT32);
   expression cmp = wasm_binop(ctx->module, op, left, right);
   emit(wasm_br(ctx->module, cmp, branch_target((int)insn->index)));
   emit(wasm_br(ctx->module, nullptr, branch_target(ctx->curr_pc + 1)));
@@ -1091,6 +979,14 @@ void lower_get_put_resolved(const bytecode_insn *insn) {
   switch (insn->kind) {
   default:
     UNREACHABLE();
+  case insn_getfield_Z:
+  case insn_putfield_Z:
+  case insn_getstatic_Z:
+  case insn_putstatic_Z:
+    load_op = WASM_OP_KIND_I32_LOAD8_U;
+    store_op = WASM_OP_KIND_I32_STORE8;
+    type = TYPE_KIND_BOOLEAN;
+    break;
   case insn_getfield_B:
   case insn_putfield_B:
   case insn_getstatic_B:
@@ -1172,7 +1068,10 @@ void lower_get_put_resolved(const bytecode_insn *insn) {
   }
 
   if (is_putfield || is_putstatic) {
-    emit(wasm_store(ctx->module, store_op, addr, get_stack(ctx->curr_sd - 1), 0, offset));
+    expression value = get_stack(ctx->curr_sd - 1);
+    if (type == TYPE_KIND_BOOLEAN)
+      value = wasm_binop(ctx->module, WASM_OP_KIND_I32_AND, value, wasm_i32_const(ctx->module, 1));
+    emit(wasm_store(ctx->module, store_op, addr, value, 0, offset));
   } else {
     int store_to = is_getstatic ? ctx->curr_sd : ctx->curr_sd - 1 - is_putfield;
     emit(set_stack(store_to, wasm_load(ctx->module, load_op, addr, 0, offset), to_wasm_type(type)));
@@ -1194,6 +1093,7 @@ void lower_local_load(const bytecode_insn *insn) {
   case insn_fload:
     type = WASM_TYPE_KIND_FLOAT32;
     break;
+  case insn_aload:
   case insn_iload:
     type = WASM_TYPE_KIND_INT32;
     break;
@@ -1215,6 +1115,7 @@ void lower_local_store(const bytecode_insn *insn) {
   case insn_fstore:
     type = WASM_TYPE_KIND_FLOAT32;
     break;
+  case insn_astore:
   case insn_istore:
     type = WASM_TYPE_KIND_INT32;
     break;
@@ -1285,9 +1186,9 @@ void lower_sqrt(const bytecode_insn *insn) {
 static int lower_instruction(const bytecode_insn *insn) {
   switch (insn->kind) {
   default:
-    UNREACHABLE();
+    return -1;
   case insn_nop:
-    UNREACHABLE();
+    return 0;
   case insn_aaload:
   case insn_aastore:
   case insn_baload:
@@ -1321,8 +1222,9 @@ static int lower_instruction(const bytecode_insn *insn) {
     lower_arraylength(insn);
     return 0;
   case insn_athrow:
-    lower_athrow(insn);
-    return 0;
+    // The interpreter also raises NPE for a null throwable and searches
+    // local handlers. A direct store to current_exception would skip both.
+    break;
   case insn_d2f:
   case insn_d2i:
   case insn_d2l:
@@ -1334,7 +1236,6 @@ static int lower_instruction(const bytecode_insn *insn) {
   case insn_i2f:
   case insn_i2l:
   case insn_i2s:
-  case insn_ior:
   case insn_l2d:
   case insn_l2f:
   case insn_l2i:
@@ -1353,6 +1254,8 @@ static int lower_instruction(const bytecode_insn *insn) {
   case insn_fdiv:
   case insn_fmul:
   case insn_fsub:
+  case insn_iand:
+  case insn_ior:
   case insn_iadd:
   case insn_imul:
   case insn_ishl:
@@ -1373,7 +1276,7 @@ static int lower_instruction(const bytecode_insn *insn) {
   case insn_fcmpg:
   case insn_fcmpl:
   case insn_lcmp:
-    lower_fused_compare(insn);
+    lower_compare(insn);
     return 0;
   case insn_drem:
     lower_drem(insn);
@@ -1464,6 +1367,7 @@ static int lower_instruction(const bytecode_insn *insn) {
   case insn_ifnonnull:
   case insn_ifnull:
     lower_branch(insn);
+    return 0;
   case insn_jsr:
     break;
   case insn_iconst:
@@ -1564,103 +1468,56 @@ static int lower_instruction(const bytecode_insn *insn) {
   return -1;
 }
 
-void free_topo_ctx(method_jit_ctx ctx) {
-  free(ctx.topo_to_block);
-  free(ctx.block_to_topo);
-  free(ctx.visited);
-  free(ctx.incoming_count);
-  free(ctx.loop_depths);
-  free(ctx.block_ends);
-  free(ctx.loop_headers);
-  free(ctx.stack_to_local);
-  free(ctx.local_to_local);
-  for (int i = 0; i < ctx.blockc; ++i) {
-    free(ctx.creations[i].requested);
+static void free_topo_ctx(method_jit_ctx *context) {
+  jit_order_free(&context->order);
+  free(context->block_ends);
+  free(context->loop_headers);
+  free(context->stack_to_local);
+  free(context->local_to_local);
+  if (context->creations) {
+    for (int i = 0; i < context->blockc; ++i)
+      arrfree(context->creations[i].requested);
   }
-  free(ctx.creations);
+  free(context->creations);
+  free(context);
 }
 
-void find_block_insertion_points(code_analysis *analy, method_jit_ctx *ctx) {
-  // For each bb, if there is a bb preceding it (in the topological sort)
-  // which branches to that bb, which is NOT its immediate predecessor in the
-  // sort, we need to introduce a wasm (block) to handle the branch. We place
-  // it at the point in the topo sort where the depth becomes equal to the
-  // depth of the topological predecessor of bb.
+// A loop encloses its whole dominator subtree. A forward jump needs a
+// surrounding block opened at the target's immediate dominator. Multiple
+// edges to the same target share one label, including explicit fallthroughs.
+static method_jit_ctx *make_topo(code_analysis *analy) {
+  method_jit_ctx *context = calloc(1, sizeof(*context));
+  if (!context || !jit_order_build(analy, &context->order)) {
+    free(context);
+    return nullptr;
+  }
+  context->analysis = analy;
+  context->blockc = analy->block_count;
+  context->creations = calloc(analy->block_count, sizeof(bb_creations_t));
+  context->block_ends = calloc(analy->block_count, sizeof(expression));
+  context->loop_headers = calloc(analy->block_count, sizeof(expression));
+  if (!context->creations || !context->block_ends || !context->loop_headers) {
+    free_topo_ctx(context);
+    return nullptr;
+  }
   for (int i = 0; i < analy->block_count; ++i) {
-    basic_block *b = analy->blocks + i;
-    for (int j = 0; j < arrlen(b->prev); ++j) {
-      int prev = b->prev[j];
-      if (ctx->block_to_topo[prev] >= ctx->block_to_topo[i] - 1)
+    const basic_block *block = analy->blocks + i;
+    int pos = context->order.block_to_topo[i];
+    if (block->is_loop_header)
+      arrput(context->creations[pos].requested, context->order.subtree_end[i] << 1);
+    for (int j = 0; j < arrlen(block->prev); ++j) {
+      if (block->prev[j] < 0 || block->prev[j] >= analy->block_count) {
+        free_topo_ctx(context);
+        return nullptr;
+      }
+      if (context->order.block_to_topo[block->prev[j]] >= pos)
         continue;
-      bb_creations_t *creations = ctx->creations + ctx->block_to_topo[b->idom];
-      arrput(creations->requested, (ctx->block_to_topo[i] << 1) + 1);
+      int start = context->order.block_to_topo[block->idom];
+      arrput(context->creations[start].requested, (pos << 1) | 1);
       break;
     }
   }
-}
-
-void topo_walk_idom(code_analysis *analy, method_jit_ctx *ctx) {
-  int current = ctx->current_block_i;
-  int start = ctx->topo_i;
-  ctx->visited[current] = 1;
-  ctx->block_to_topo[current] = ctx->topo_i;
-  ctx->topo_to_block[ctx->topo_i++] = current;
-  ctx->loop_depths[current] = ctx->loop_depth;
-  basic_block *b = analy->blocks + current;
-  bool is_loop_header = b->is_loop_header;
-  // Sort successors by reverse post-order in the original DFS
-  dominated_list_t idom = b->idominates;
-  int *sorted = malloc(arrlen(idom.list) * sizeof(int));
-  memcpy(sorted, idom.list, arrlen(idom.list) * sizeof(int));
-  for (int i = 1; i < arrlen(idom.list); ++i) {
-    int j = i;
-    while (j > 0 && analy->blocks[sorted[j - 1]].dfs_post < analy->blocks[sorted[j]].dfs_post) {
-      int tmp = sorted[j];
-      sorted[j] = sorted[j - 1];
-      sorted[j - 1] = tmp;
-      j--;
-    }
-  }
-  // Recurse on the sorted successors
-  ctx->loop_depth += is_loop_header;
-  for (int i = 0; i < arrlen(idom.list); ++i) {
-    int next = sorted[i];
-    ctx->current_block_i = next;
-    topo_walk_idom(analy, ctx);
-  }
-  ctx->loop_depth -= is_loop_header;
-  bb_creations_t *creations = ctx->creations + start;
-  if (is_loop_header)
-    arrput(creations->requested, ctx->topo_i << 1);
-  free(sorted);
-}
-
-method_jit_ctx *make_topo(code_analysis *analy) {
-  method_jit_ctx *ctx = calloc(1, sizeof(*ctx));
-  ctx->topo_to_block = calloc(analy->block_count, sizeof(int));
-  ctx->block_to_topo = calloc(analy->block_count, sizeof(int));
-  ctx->visited = calloc(analy->block_count, sizeof(int));
-  ctx->incoming_count = calloc(analy->block_count, sizeof(int));
-  ctx->loop_depths = calloc(analy->block_count, sizeof(int));
-  ctx->creations = calloc(analy->block_count, sizeof(bb_creations_t));
-  ctx->block_ends = calloc(analy->block_count, sizeof(wasm_expression *));
-  ctx->loop_headers = calloc(analy->block_count, sizeof(wasm_expression *));
-  ctx->blockc = analy->block_count;
-  ctx->current_block_i = ctx->topo_i = ctx->loop_depth = 0;
-  for (int i = 0; i < analy->block_count; ++i) {
-    basic_block *b = analy->blocks + i;
-    for (int j = 0; j < arrlen(b->next); ++j)
-      ctx->incoming_count[b->next[j]] += !b->is_backedge[j];
-  }
-  // Perform a post-order traversal of the immediate dominator tree. Whenever
-  // reaching a loop header, output the loop header immediately, then everything
-  // in the subtree as one contiguous block. We output them in reverse postorder
-  // relative to a DFS on the original CFG, to guarantee that the final
-  // topological sort respects the forward edges in the original graph.
-  topo_walk_idom(analy, ctx);
-  assert(ctx->topo_i == analy->block_count);
-  find_block_insertion_points(analy, ctx);
-  return ctx;
+  return context;
 }
 
 typedef struct {
@@ -1677,6 +1534,7 @@ typedef struct {
 static int cmp_ints_reverse(const void *a, const void *b) { return *(int *)b - *(int *)a; }
 
 void free_dumb_jit_result(dumb_jit_result *result) {
+  free_wasm_instantiation_result(result->instantiation);
   free(result->pc_to_oops.count);
   free(result);
 }
@@ -1684,21 +1542,129 @@ void free_dumb_jit_result(dumb_jit_result *result) {
 expression compile_bb(basic_block *bb) {
   // Go instruction by instruction, if an instruction returns -1 then we're done
   ctx->building = nullptr;
-  ctx->curr_pc = bb->start_index;
-  ctx->curr_sd = ctx->analysis->insn_index_to_sd[ctx->curr_pc];
   CHECK(bb->insn_count > 0);
   for (int i = 0; i < bb->insn_count; ++i) {
-    const bytecode_insn *insn = bb->start + i;
-    int ret = lower_instruction(insn);
-    if (ret != 0)
-      break;
+    ctx->curr_pc = bb->start_index + i;
+    ctx->curr_sd = ctx->analysis->insn_index_to_sd[ctx->curr_pc];
+    if (lower_instruction(bb->start + i) < 0 || ctx->requires_interpreter) {
+      arrfree(ctx->building);
+      return nullptr;
+    }
   }
-  CHECK(arrlen(ctx->building) > 0);
   expression result = arrlen(ctx->building) == 1
                           ? ctx->building[0]
                           : wasm_block(ctx->module, ctx->building, arrlen(ctx->building), wasm_void(), false);
   arrfree(ctx->building);
   return result;
+}
+
+// Keep code generation independent of Emscripten's JS module loader.
+static wasm_function *build_method(wasm_module *module, cp_method *method) {
+  attribute_code *code = method->code;
+  code_analysis *analy = method->code_analysis;
+  if (method_argc(method) > code->max_locals)
+    return nullptr;
+  ctx = make_topo(analy);
+  if (!ctx)
+    return nullptr;
+  ctx->module = module;
+  wasm_function *fn = nullptr;
+  inchoate_expression *expr_stack = nullptr;
+  expression *children = nullptr;
+  size_t stack_slots = 4 * (code->max_stack + 1);
+  size_t local_slots = 4 * (code->max_locals + 1);
+  ctx->stack_to_local = malloc(stack_slots * sizeof(int));
+  ctx->local_to_local = malloc(local_slots * sizeof(int));
+  if (!ctx->stack_to_local || !ctx->local_to_local)
+    goto cleanup;
+  memset(ctx->stack_to_local, -1, stack_slots * sizeof(int));
+  memset(ctx->local_to_local, -1, local_slots * sizeof(int));
+
+  wasm_value_type returns = to_wasm_type(method->descriptor->return_type.repr_kind);
+
+  wasm_value_type *params_list = method_params(method);
+  init_function_builder(ctx->module, &ctx->fb, params_list, (wasm_type){.val = returns});
+  for (int i = 2; i < arrlen(params_list); ++i)
+    ctx->local_to_local[slot_index(i - 2, params_list[i])] = i;
+  arrfree(params_list);
+
+  // The root block encloses the entire method.
+  *arraddnptr(expr_stack, 1) =
+      (inchoate_expression){wasm_block(module, nullptr, 0, wasm_void(), false), 0, analy->block_count, false};
+
+  // Iterate through each block
+  for (ctx->topo_i = 0; ctx->topo_i <= analy->block_count; ++ctx->topo_i) {
+    // First close off any blocks as appropriate
+    int stack_count = arrlen(expr_stack);
+    for (int i = stack_count - 1; i >= 0; --i) {
+      inchoate_expression *expr = expr_stack + i;
+      if (expr->close_at == ctx->topo_i) {
+        // Take expressions i + 1 through stack_count - 1 inclusive and
+        // make them the contents of the block
+        arrsetlen(children, stack_count - i - 1);
+        for (int j = i + 1; j < stack_count; ++j)
+          children[j - i - 1] = expr_stack[j].ref;
+        wasm_update_block(module, expr->ref, children, arrlen(children), wasm_void(), expr->is_loop);
+        // Update the handles for blocks and loops to break to
+        if (ctx->topo_i < analy->block_count)
+          ctx->block_ends[ctx->topo_i] = nullptr;
+        if (expr->is_loop)
+          ctx->loop_headers[expr->started_at] = nullptr;
+        expr->close_at = -1;
+        stack_count = i + 1;
+      }
+    }
+    arrsetlen(expr_stack, stack_count);
+    // Done pushing expressions
+    if (ctx->topo_i == analy->block_count)
+      break;
+    // Then create (block)s and (loop)s as appropriate. First create blocks
+    // in reverse order of the topological order of their targets. So, if
+    // at the current block we are to initiate blocks ending at block with
+    // topo indices 9, 12, and 13, push the block for 13 first.
+    //
+    // Because blocks have a low bit of 1 in the encoding, they are larger in index and placed first.
+    bb_creations_t *creations = ctx->creations + ctx->topo_i;
+    if (arrlen(creations->requested) > 1)
+      qsort(creations->requested, arrlen(creations->requested), sizeof(int), cmp_ints_reverse);
+    for (int i = 0; i < arrlen(creations->requested); ++i) {
+      int block_i = creations->requested[i];
+      int is_loop = !(block_i & 1);
+      block_i >>= 1;
+      expression block = wasm_block(module, nullptr, 0, wasm_void(), is_loop);
+      *arraddnptr(expr_stack, 1) = (inchoate_expression){block, ctx->topo_i, block_i, is_loop};
+      if (is_loop)
+        ctx->loop_headers[ctx->topo_i] = block;
+      else
+        ctx->block_ends[block_i] = block;
+    }
+    int block_i = ctx->order.topo_to_block[ctx->topo_i];
+    basic_block *bb = analy->blocks + block_i;
+    expression expr = compile_bb(bb);
+    if (!expr) {
+      goto cleanup;
+    }
+    *arraddnptr(expr_stack, 1) = (inchoate_expression){expr, ctx->topo_i, -1, false};
+  }
+
+  expression body = expr_stack[0].ref;
+  // JVM return instructions return explicitly. The outer void block
+  // therefore has no reachable fallthrough in a value-returning method.
+  if (returns != WASM_TYPE_KIND_VOID) {
+    expression steps[] = {body, wasm_unreachable(module)};
+    body = wasm_block(module, steps, 2, (wasm_type){.val = returns}, false);
+  }
+  fn = finalize_function_builder(&ctx->fb, "run", body);
+  wasm_export_function(module, fn);
+
+cleanup:
+  arrfree(children);
+  arrfree(expr_stack);
+  arrfree(ctx->fb.params);
+  arrfree(ctx->fb.locals);
+  free_topo_ctx(ctx);
+  ctx = nullptr;
+  return fn;
 }
 
 dumb_jit_result *dumb_jit_compile(cp_method *method, dumb_jit_options options) {
@@ -1712,121 +1678,37 @@ dumb_jit_result *dumb_jit_compile(cp_method *method, dumb_jit_options options) {
   if (!code || !analy)
     return nullptr;
 
-  scan_basic_blocks(code, analy);
+  if (scan_basic_blocks(code, analy))
+    return nullptr;
   compute_dominator_tree(analy);
   int fail = attempt_reduce_cfg(analy);
   if (fail) {
     return nullptr;
   }
 
-  dumb_jit_result *result = nullptr;
-
-  pc_to_oop_count pc_to_oops = {};
-  pc_to_oops.count = calloc(code->insn_count, sizeof(u16));
-  pc_to_oops.max_pc = code->insn_count;
-
   wasm_module *module = wasm_module_create();
-  ctx = make_topo(analy);
-  ctx->module = module;
-  ctx->pc_to_oops = &pc_to_oops;
-  ctx->stack_to_local = calloc(4 * (code->max_stack + 1), sizeof(int));
-  memset(ctx->stack_to_local, -1, 16 * (code->max_stack + 1));
-  ctx->local_to_local = calloc(4 * code->max_locals, sizeof(int));
-  memset(ctx->local_to_local, -1, 16 * code->max_locals);
-
-  wasm_value_type returns = to_wasm_type(method->descriptor->return_type.repr_kind);
-
-  wasm_value_type *params_list = nullptr;
-  arrput(params_list, WASM_TYPE_KIND_INT32);
-  arrput(params_list, WASM_TYPE_KIND_INT32);
-  if (!(method->access_flags & ACCESS_STATIC)) { // this
-    arrput(params_list, WASM_TYPE_KIND_INT32);
+  if (!build_method(module, method)) {
+    wasm_module_free(module);
+    return nullptr;
   }
-  for (int i = 0; i < method->descriptor->args_count; ++i) {
-    arrput(params_list, to_wasm_type(method->descriptor->args[i].repr_kind));
-  }
-  CHECK(arrlen(params_list) == method_argc(method) + 2 /* thread, method */);
-  init_function_builder(ctx->module, &ctx->fb, params_list, (wasm_type){.val = returns});
-  arrfree(params_list);
-
-  inchoate_expression *expr_stack = nullptr;
-
-  // Push an initial boi
-  *arraddnptr(expr_stack, 1) =
-      (inchoate_expression){wasm_block(module, nullptr, 0, wasm_void(), false), 0, analy->block_count, false};
-
-  // Iterate through each block
-  for (ctx->topo_i = 0; ctx->topo_i <= analy->block_count; ++ctx->topo_i) {
-    // First close off any blocks as appropriate
-    int stack_count = arrlen(expr_stack);
-    for (int i = stack_count - 1; i >= 0; --i) {
-      inchoate_expression *expr = expr_stack + i;
-      if (expr->close_at == ctx->topo_i) {
-        // Take expressions i + 1 through stack_count - 1 inclusive and
-        // make them the contents of the block
-        expression *exprs = alloca((stack_count - i - 1) * sizeof(expression));
-        for (int j = i + 1; j < stack_count; ++j)
-          exprs[j - i - 1] = expr_stack[j].ref;
-        wasm_update_block(module, expr->ref, exprs, stack_count - i - 1, wasm_void(), expr->is_loop);
-        // Update the handles for blocks and loops to break to
-        if (ctx->topo_i < analy->block_count)
-          ctx->block_ends[ctx->topo_i] = nullptr;
-        if (expr->is_loop)
-          ctx->loop_headers[expr->started_at] = nullptr;
-        expr->close_at = -1;
-        stack_count = i + 1;
-      }
-    }
-    // Done pushing expressions
-    if (ctx->topo_i == analy->block_count)
-      break;
-    // Then create (block)s and (loop)s as appropriate. First create blocks
-    // in reverse order of the topological order of their targets. So, if
-    // at the current block we are to initiate blocks ending at block with
-    // topo indices 9, 12, and 13, push the block for 13 first.
-    //
-    // Because blocks have a low bit of 1 in the encoding, they are larger in index and placed first.
-    bb_creations_t *creations = ctx->creations + ctx->topo_i;
-    qsort(creations->requested, arrlen(creations->requested), sizeof(int), cmp_ints_reverse);
-    for (int i = 0; i < arrlen(creations->requested); ++i) {
-      int block_i = creations->requested[i];
-      int is_loop = !(block_i & 1);
-      block_i >>= 1;
-      expression block = wasm_block(module, nullptr, 0, wasm_void(), is_loop);
-      *arraddnptr(expr_stack, 1) = (inchoate_expression){block, ctx->topo_i, block_i, is_loop};
-      if (is_loop)
-        ctx->loop_headers[ctx->topo_i] = block;
-      else
-        ctx->block_ends[block_i] = block;
-    }
-    int block_i = ctx->topo_to_block[ctx->topo_i];
-    basic_block *bb = analy->blocks + block_i;
-    expression expr = compile_bb(bb);
-    if (!expr) {
-      goto error_2;
-    }
-    *arraddnptr(expr_stack, 1) = (inchoate_expression){expr, ctx->topo_i, -1, false};
-  }
-
-  expression body = expr_stack[0].ref;
-  wasm_function *fn = finalize_function_builder(&ctx->fb, "run", body);
-  fn->exported = true;
-
-  wasm_instantiation_result *instantiated = wasm_instantiate_module(ctx->module, method->name.chars);
+  wasm_instantiation_result *instantiated = wasm_instantiate_module(module, method->name.chars);
+  wasm_module_free(module);
   if (instantiated->status == WASM_INSTANTIATION_FAIL) {
     free_wasm_instantiation_result(instantiated);
-    goto error_2;
+    return nullptr;
   }
-
-  wasm_module_free(ctx->module);
-
-  result = calloc(1, sizeof(dumb_jit_result));
+  dumb_jit_result *result = calloc(1, sizeof(dumb_jit_result));
+  if (!result) {
+    free_wasm_instantiation_result(instantiated);
+    return nullptr;
+  }
   result->entry = instantiated->run;
   result->instantiation = instantiated;
-  result->pc_to_oops = pc_to_oops;
-
-error_2:
-  free_topo_ctx(*ctx);
-  free(ctx);
+  result->pc_to_oops.count = calloc(code->insn_count, sizeof(u16));
+  if (!result->pc_to_oops.count) {
+    free_dumb_jit_result(result);
+    return nullptr;
+  }
+  result->pc_to_oops.max_pc = code->insn_count;
   return result;
 }

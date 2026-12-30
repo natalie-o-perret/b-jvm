@@ -40,6 +40,11 @@ extern "C" {
   X(clone_not_supported_exception, "java/lang/CloneNotSupportedException")                                             \
   X(illegal_monitor_state_exception, "java/lang/IllegalMonitorStateException")                                         \
   X(internal_error, "java/lang/InternalError")                                                                         \
+  X(wrong_method_type_exception, "java/lang/invoke/WrongMethodTypeException")                                          \
+  X(bootstrap_method_error, "java/lang/BootstrapMethodError")                                                          \
+  X(no_class_def_found_error, "java/lang/NoClassDefFoundError")                                                        \
+  X(no_such_method_error, "java/lang/NoSuchMethodError")                                                               \
+  X(no_such_field_error, "java/lang/NoSuchFieldError")                                                                 \
   X(verify_error, "java/lang/VerifyError")                                                                             \
   X(illegal_state_exception, "java/lang/IllegalStateException")                                                        \
   X(unix_exception, "sun/nio/fs/UnixException")

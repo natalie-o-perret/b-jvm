@@ -91,6 +91,8 @@ static int link_array_class(vm_thread *thread, classdesc *cd) {
     while (a->array_type) {
       a = a->array_type;
       a->state = st;
+      if (status)
+        a->linkage_error = thread->current_exception;
     }
   }
   setup_super_hierarchy(cd);
@@ -136,8 +138,31 @@ void create_template_interpreter_frame(cp_method *method) {
   memcpy(method->template_frame, &frame, sizeof(frame));
 }
 
+#if BJVM_ENABLE_FINALIZATION
+// The JDK starts the Finalizer thread during VM bootstrap. Do not retain
+// the class or method in process-wide state shared by multiple VMs.
+cp_method *finalizer_registration(vm_thread *thread) {
+  classdesc *finalizer = bootstrap_lookup_class(thread, STR("java/lang/ref/Finalizer"));
+  if (!finalizer)
+    return nullptr;
+  if (finalizer->state < CD_STATE_INITIALIZING) {
+    AWAIT_READY(initialize_class, thread, finalizer);
+    if (thread->current_exception)
+      return nullptr;
+  }
+  cp_method *method = method_lookup(finalizer, STR("register"), STR("(Ljava/lang/Object;)V"), false, false);
+  if (!method)
+    raise_vm_exception(thread, STR("java/lang/NoSuchMethodError"), STR("Finalizer.register"));
+  return method;
+}
+#endif
+
 // Link the class.
 int link_class(vm_thread *thread, classdesc *cd) {
+  if (cd->state == CD_STATE_LINKAGE_ERROR) {
+    raise_exception_object(thread, cd->linkage_error);
+    return -1;
+  }
   if (cd->state != CD_STATE_LOADED) {
     return 0;
   }
@@ -245,6 +270,12 @@ int link_class(vm_thread *thread, classdesc *cd) {
   // Create static field memory, initializing all to 0
   cd->static_fields = arena_alloc(&cd->arena, static_offset, sizeof(u8));
   cd->instance_bytes = nonstatic_offset;
+
+#if BJVM_ENABLE_FINALIZATION
+  // java.lang.Object.finalize is empty. A subclass may inherit an override.
+  cp_method *finalize = method_lookup(cd, STR("finalize"), STR("()V"), true, false);
+  cd->has_finalizer = finalize && finalize->my_class->super_class && !(finalize->access_flags & ACCESS_STATIC);
+#endif
 
   // Set up vtable and itables
   set_up_function_tables(cd);

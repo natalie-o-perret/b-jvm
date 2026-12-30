@@ -12,6 +12,7 @@ else ()
 endif ()
 
 option(DCHECKS_ENABLED "Enable DCHECKs" ${DCHECK_DEFAULT})
+option(BJVM_ENABLE_FINALIZATION "Enable legacy Java finalization (experimental)" OFF)
 
 file(GLOB bjvm_SRC CONFIGURE_DEPENDS "*.c" "*.h")
 file(GLOB bjvm_wasm_SRC CONFIGURE_DEPENDS "wasm/*.c" "wasm/*.h")

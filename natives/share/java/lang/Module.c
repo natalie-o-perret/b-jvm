@@ -1,4 +1,5 @@
 #include "objects.h"
+#include "arrays.h"
 
 #include <natives-dsl.h>
 
@@ -19,8 +20,25 @@ DECLARE_NATIVE("java/lang", Module, defineModule0,
     return value_null(); // oom
   }
 
-  define_module(thread->vm, hslc(s), args[0].handle->obj);
+  module *owner = define_module(thread->vm, hslc(s), args[0].handle->obj);
   free_heap_str(s);
+
+  // The runtime image is a flat classpath, so recover boot package ownership
+  // from the JDK rather than guessing it from the first path segment.
+  obj_header *packages = args[4].handle->obj;
+  if (packages) {
+    for (int i = 0; i < ArrayLength(packages); ++i) {
+      heap_string package;
+      if (read_string_to_utf8(thread, &package, ReferenceArrayLoad(packages, i)))
+        return value_null();
+      for (u32 j = 0; j < package.len; ++j)
+        if (package.chars[j] == '.')
+          package.chars[j] = '/';
+      (void)hash_table_insert(&thread->vm->module_packages, package.chars, package.len, owner);
+      free_heap_str(package);
+    }
+    bind_module_packages(thread->vm);
+  }
 
   return value_null();
 }

@@ -55,4 +55,24 @@ TEST_CASE("Folder in classpath") {
   free_classpath(&cp);
 }
 
+TEST_CASE("Empty classpath segments, lookup and partial failure") {
+  classpath cp;
+  REQUIRE(init_classpath(&cp, STR(":first::test_files/intact_jar/ok.jar:")) == nullptr);
+  u8 *bytes;
+  size_t len;
+  REQUIRE(lookup_classpath(&cp, STR(""), &bytes, &len) == -1);
+  REQUIRE(bytes == nullptr);
+  REQUIRE(len == 0);
+  REQUIRE(lookup_classpath(&cp, STR("Egg.class"), &bytes, &len) == 0);
+  REQUIRE(len > 0);
+  free(bytes);
+  free_classpath(&cp);
+
+  char *error = init_classpath(&cp, STR("first:test_files/intact_jar/ok.jar:missing.jar"));
+  REQUIRE(error != nullptr);
+  REQUIRE(cp.entries == nullptr);
+  free(error);
+  free_classpath(&cp);
+}
+
 TEST_SUITE_END;

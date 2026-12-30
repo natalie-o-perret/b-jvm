@@ -11,6 +11,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <dirent.h>
 #endif
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -147,12 +148,24 @@ DECLARE_NATIVE("sun/nio/fs", UnixNativeDispatcher, open0, "(JII)I") {
 }
 
 DECLARE_NATIVE("sun/nio/fs", UnixNativeDispatcher, access0, "(JI)I") {
+  // JDK 23 checks errno in Java. Files.exists and Files.isReadable must
+  // return false when a path is absent, while checkAccess translates errors.
   int result = access((char const *)args[0].l, args[1].i);
-  if (result == 0)
-    return (stack_value){.i = 0};
+  return (stack_value){.i = result == 0 ? 0 : errno};
+}
 
-  thread->current_exception = create_unix_exception(thread, errno);
-  return value_null();
+DECLARE_NATIVE("sun/nio/fs", UnixNativeDispatcher, realpath0, "(J)[B") {
+  char *path = realpath((const char *)args[0].l, nullptr);
+  if (!path) {
+    thread->current_exception = create_unix_exception(thread, errno);
+    return value_null();
+  }
+  size_t len = strlen(path);
+  obj_header *bytes = CreatePrimitiveArray1D(thread, TYPE_KIND_BYTE, len);
+  if (bytes)
+    memcpy(ArrayData(bytes), path, len);
+  free(path);
+  return (stack_value){.obj = bytes};
 }
 
 DECLARE_NATIVE("sun/nio/ch", UnixFileDispatcherImpl, size0, "(Ljava/io/FileDescriptor;)J") {

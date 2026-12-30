@@ -1,3 +1,11 @@
+// For a worked stack trace, the continuation table and a test guide, see
+// docs/interpreter.md. Start at interpret_2 for frame transitions, then
+// follow entry_impl_void or entry_notco_impl into an individual handler.
+//
+// There are two PCs worth watching. Within a handler, pc is the index of
+// the decoded instruction under execution. frame->program_counter is the
+// last published index. They may differ during straight-line execution.
+// The analyser, exception tables and collector all use decoded indices.
 // Interpreter v2, a significant improvement over v1.
 //
 // There are implementations for TOS types of int/long/reference, float, and double. Some instruction/TOS
@@ -41,9 +49,11 @@
 // The handler return value is the index of the handler of the next bytecode instruction, encoded as
 // 4 * instruction kind + tos type (which is fast to compute and lets all handlers be packed into one giant br_table
 // instruction). return and throw instructions are special-cased to return the appropriate value. Also, a return value
-// of 0, RETVAL_ASYNC_SUSPEND, RETVAL_EXCEPTION, or RETVAL_FUEL_CHECK is used to indicate that control should be
-// passed back to the main interpreter loop. (0 is unused in practice because it corresponds to a nop instruction, which
-// javac never emits -- we may fix this at some point.)
+// of 0, RETVAL_ASYNC_SUSPEND, RETVAL_EXCEPTION_THROWN or RETVAL_FUEL_CHECK
+// transfers control to the frame loop. Zero is also used after a callee
+// has been pushed. The frame loop checks stack ownership, suspension
+// and exception state to distinguish these exits from ordinary returns.
+// The packed index for a void nop also collides with zero.
 //
 // Codegen on x86 is probably suboptimal for no-tails, because of the fewer registers. More effort is needed to
 // determine which bytecodes can be profitably inlined on this architecture.
@@ -51,7 +61,7 @@
 // JS POSTPROCESSING
 //
 // The force outline intrinsic converts the calls to force-outlined bytecodes into calls to a typed funcref table,
-// which avoids various safety checks. The postprocessor may be found in codegen/wasm_opt.js and is compiled from
+// which avoids various safety checks. The postprocessor may be found in codegen/wasm-opt.js and is compiled from
 // https://github.com/anematode/binaryen.
 
 #include "arrays.h"
@@ -95,6 +105,15 @@
   }
 #endif
 
+// A handler's suffix describes the incoming cache. A binary integer
+// handler reads its left operand from (sp - 2)->l and its right operand
+// from tos. The outgoing cache is specified independently by the dispatch
+// macro. For example, i2d enters through int and leaves through double.
+//
+// Use NEXT after an ordinary instruction. Use JMP after moving insns to
+// the destination or changing the opcode in place. A second increment
+// here would skip the first instruction at a branch target or the actual
+// operation just installed by a resolver.
 // If DO_TAILS is true, use a sequence of tail calls rather than computed goto. We try to make the code reasonably
 // generic to handle both cases efficiently. The macros necessary for the code to be semi-readable are defined here.
 #ifdef EMSCRIPTEN
@@ -323,6 +342,15 @@ EMSCRIPTEN_KEEPALIVE
 int32_t __interpreter_intrinsic_max_insn() { return MAX_INSN_KIND; }
 
 // Same as SPILL(tos), but when no top-of-stack value is available
+// Publishing a frame is a contract with push_thread_roots in gc.c. The
+// collector visits reference slots described by stack_states[pc] for the
+// incoming stack depth. Spill before an operation that can allocate or
+// suspend, while the actual operands still match that description.
+//
+// SPILL_VOID only publishes the PC and budget. A typed handler with a
+// live cached reference must also materialise that slot. After collection,
+// discard any C pointer derived from the previous address. RELOAD refreshes
+// only the cached operand. Other live objects need scanned slots or handles.
 #define SPILL_VOID                                                                                                     \
   frame->program_counter = pc;                                                                                         \
   thread->fuel = (u32)FUEL;
@@ -342,8 +370,10 @@ int32_t __interpreter_intrinsic_max_insn() { return MAX_INSN_KIND; }
 #define RELOAD(tos)                                                                                                    \
   tos = _Generic(tos, s64: (*(sp - 1)).l, float: (*(sp - 1)).f, double: (*(sp - 1)).d, obj_header *: (*(sp - 1)).obj);
 
-// For a bytecode that takes no arguments, given an implementation for the int TOS type, generate adapter funcsptions
-// which push the current TOS value onto the stack and then call the void TOS implementation.
+// Generate adapters for handlers that operate on materialised operands.
+// The reserved slot at sp - 1 already belongs to the cached value, so
+// storing it does not increment sp. The void implementation can then
+// inspect memory directly, even when the operand stack is nonempty.
 #define FORWARD_TO_NULLARY(which)                                                                                      \
   static s64 which##_impl_int(ARGS_INT) {                                                                              \
     *(sp - 1) = (stack_value){.l = tos};                                                                               \
@@ -447,7 +477,7 @@ static s64 float_to_long(float const x) {
 // Convert getstatic and putstatic instructions into one of the resolved forms -- or throw a linkage error if
 // appropriate. The stack should be made consistent before this function is called, as it may interrupt.
 DECLARE_ASYNC(int, resolve_getstatic_putstatic,
-  locals(cp_field_info *field_info; cp_class_info *class),
+  locals(cp_field_info *field_info),
   arguments(vm_thread *thread; bytecode_insn *inst;),
   invoked_methods(invoked_method(initialize_class)));
 
@@ -519,6 +549,15 @@ typedef enum {
   CONT_SYNCHRONIZED_METHOD
 } continuation_point;
 
+// A continuation belongs to an unfinished operation on one VM frame.
+// The scheduler uses wakeup to decide when to try again. The operation
+// tag selects both the active union member and the resume routine.
+// Java instructions resume in async_resume_impl_void, native calls in
+// interpret_2 and synchronised method entry in do_entry_synchronization.
+//
+// The union is copied by value across suspension. Keep managed references
+// in rooted slots or handles. The collector does not infer a root map
+// from the bytes of this union.
 typedef struct {
   void *wakeup;
   continuation_point pnt;
@@ -561,6 +600,9 @@ static s32 grow_async_stack(vm_thread *thread) {
   return 0;
 }
 
+// Growth can relocate every continuation. Do not retain a pointer returned
+// by push, peek or pop across another push. Copy a context out before
+// calling an async helper that may itself enter the interpreter.
 static continuation_frame *async_stack_push(vm_thread *thread) {
 #define stk thread->stack.async_call_stack
 
@@ -585,6 +627,11 @@ static continuation_frame *async_stack_peek(vm_thread *thread) {
 
 /** FUEL CHECKING */
 
+// A budget check is cheaper than reading a clock on every branch. Running
+// out of fuel sends control to the frame loop with the branch still
+// unexecuted. Replenish the budget even if the deadline has not expired.
+// The synchronous caller cannot accept an incomplete future, so suppress
+// scheduler preemption while synchronous_depth is nonzero.
 [[maybe_unused]]
 static bool refuel_check(vm_thread *thread) {
   const int REFUEL = 200000;
@@ -690,30 +737,24 @@ DEFINE_ASYNC(resolve_getstatic_putstatic) {
 #define inst self->args.inst
 #define thread self->args.thread
   self->field_info = &inst->cp->field;
-  self->class = self->field_info->class_info;
 
-  // First, attempt to resolve the class that the instruction is referring to.
-  if (resolve_class(thread, self->class))
-    ASYNC_RETURN(-1);
-
-  // Then, attempt to initialize the class.
-  AWAIT(initialize_class, thread, self->class->classdesc);
-  if (thread->current_exception)
+  if (resolve_field(thread, self->field_info))
     ASYNC_RETURN(-1);
 
 #define field self->field_info->field
 
-  // Look up the field on the class.
-  field = field_lookup(self->class->classdesc, self->field_info->nat->name, self->field_info->nat->descriptor);
-
-  // Check that the field exists on the class and is static. (TODO access checks)
-  if (!field || !(field->access_flags & ACCESS_STATIC)) {
+  if (!(field->access_flags & ACCESS_STATIC)) {
     INIT_STACK_STRING(complaint, 1000);
     bprintf(complaint, "Expected static field %.*s on class %.*s", fmt_slice(self->field_info->nat->name),
             fmt_slice(self->field_info->class_info->name));
     raise_incompatible_class_change_error(thread, complaint);
     ASYNC_RETURN(-1);
   }
+
+  // A static access initialises the class declaring the resolved field.
+  AWAIT(initialize_class, thread, field->my_class);
+  if (thread->current_exception)
+    ASYNC_RETURN(-1);
 
   // Select the appropriate resolved instruction kind.
   bool putstatic = inst->kind == insn_putstatic;
@@ -729,6 +770,11 @@ DEFINE_ASYNC(resolve_getstatic_putstatic) {
   ASYNC_END(0);
 }
 
+// Resolution can execute Java code, trigger collection and suspend more
+// than once. The caller must spill before invoking this macro. A pending
+// future saves the resolver context with the original PC. On success
+// the rewritten instruction still needs to perform its stack effect.
+// Redispatch to that instruction, leaving its operands in place.
 #define TryResolve(thread_, insn_, frame_, sp_)                                                                        \
   do {                                                                                                                 \
     resolve_insn_t ctx = {.args = {thread_, insn_, frame_, sp_}};                                                      \
@@ -934,6 +980,10 @@ insn_code_kind getfield_putfield_resolved_kind(bool putfield, type_kind field_ki
   }
 }
 
+// The receiver occupies the top slot for a read and the slot below the
+// new value for a write. Both operands have been materialised by the
+// entry adapter. Resolution caches the field offset, so later accesses
+// can use the current receiver even if it moved during collection.
 DEFINE_ASYNC(resolve_getfield_putfield) {
   // For brevity
 #define inst self->args.inst
@@ -1147,6 +1197,11 @@ static s64 putfield_D_impl_double(ARGS_DOUBLE) {
 
 /** Arithmetic operations */
 
+// Java addition, subtraction and multiplication keep the low result bits.
+// Use unsigned operands for wrapping arithmetic so C signed overflow
+// cannot invalidate the calculation. Shifts mask their distances to the
+// operand width. The integer carrier holds both int and long, so choose
+// the evaluation width from the opcode rather than sizeof(tos).
 // Binary operation on two integers (ints or longs)
 #define INTEGER_BIN_OP(which, eval)                                                                                    \
   static s64 which##_impl_int(ARGS_INT) {                                                                              \
@@ -1303,6 +1358,11 @@ static s64 lrem_impl_int(ARGS_INT) {
   NEXT_INT(java_lrem(a, b));
 }
 
+// An array load consumes the array and index and leaves one value. A
+// store consumes array, index and value. For a store the cached value
+// can be a reference or a primitive, while the array and index are both
+// already in memory. Keep the original depth until null, bounds and
+// reference compatibility checks have succeeded.
 /** Array instructions (arraylength, array loads, array stores) */
 
 static s64 arraylength_impl_int(ARGS_INT) {
@@ -1390,6 +1450,11 @@ static s64 aastore_impl_int(ARGS_INT) {
 
 /** Control-flow instructions (returns, jumps, branches) */
 
+// Return handlers share an s64 transport with dispatch. The outer loop
+// recognises normal completion by the absence of a pending suspension,
+// new frame or exception. Preserve floating-point bits across that
+// transport, including signed zero and NaN payloads. The caller's next
+// instruction determines which carrier to load.
 static s64 return_impl_void(ARGS_VOID) {
   DEBUG_CHECK();
   SPILL_VOID
@@ -1431,6 +1496,10 @@ static s64 dreturn_impl_double(ARGS_DOUBLE) {
   return a;
 }
 
+// Analysis encodes a simple branch delta in bytes between decoded
+// records. A switch instead carries absolute instruction indices. Its
+// handler subtracts one from a target to compensate for the final NEXT.
+// Do not apply the switch adjustment to a branch ending in JMP.
 static s64 goto_impl_void(ARGS_VOID) {
   DEBUG_CHECK();
   FUEL_CHECK_VOID
@@ -1562,6 +1631,10 @@ static s64 if_acmpne_impl_int(ARGS_INT) {
   STACK_POLYMORPHIC_JMP(*(sp - 1))
 }
 
+// A contended monitorenter is still at its original PC while waiting.
+// The saved acquire context finishes the same operation on resumption.
+// After success, use the next instruction's stack depth. Dispatching
+// monitorenter again would increment the monitor's recursion count.
 /** Monitors */
 
 static s64 monitorenter_impl_int(ARGS_INT) {
@@ -1632,6 +1705,10 @@ static s64 new_impl_void(ARGS_VOID) {
 }
 FORWARD_TO_NULLARY(new)
 
+// Resolution and class initialisation finish before allocation. The object
+// does not belong to the incoming stack map. Reserve its operand slot only
+// once allocation succeeds, then forward the new reference in the integer
+// carrier without another allocating call in between.
 static s64 new_resolved_impl_void(ARGS_VOID) {
   DEBUG_CHECK();
   SPILL_VOID
@@ -1755,10 +1832,17 @@ __attribute__((noinline)) static s64 invokestatic_impl_void(ARGS_VOID) {
 }
 FORWARD_TO_NULLARY(invokestatic)
 
+// By this point push_frame has installed a new thread stack top. The
+// caller stays parked at the invoke. interpret_2 notices the new top,
+// runs the callee and advances the caller only on normal completion.
+// An exceptional return searches the caller's handlers at the invoke PC.
 #define AttemptInvoke(thread, invoked_frame, argc, returns) return 0;
 
 #define JIT_THRESHOLD 500
 
+// Automatic method compilation is disabled. Browser execution still uses
+// the Wasm implementation of this interpreter. Experimental codegen tests
+// exercise the separate backend in test/jit without entering this path.
 void attempt_jit(cp_method *method) {
   method->call_count = INT_MIN;
   return;
@@ -1926,8 +2010,9 @@ __attribute__((noinline)) static s64 invokespecial_impl_void(ARGS_VOID) {
     return RETVAL_EXCEPTION_THROWN;
   }
 
-  // If this is the <init> method of Object, make it a nop
-  if (utf8_equals(candidate->my_class->name, "java/lang/Object") && utf8_equals(candidate->name, "<init>")) {
+  // With finalization enabled, Object.<init> must inspect the dynamic receiver.
+  if (!BJVM_ENABLE_FINALIZATION && utf8_equals(candidate->my_class->name, "java/lang/Object") &&
+      utf8_equals(candidate->name, "<init>")) {
     insn->kind = insn_pop;
   } else {
     insn->kind = insn_invokespecial_resolved;
@@ -1946,6 +2031,15 @@ static s64 invokespecial_resolved_impl_void(ARGS_VOID) {
   NPE_ON_NULL(receiver);
 
   cp_method *receiver_method = insn->ic;
+#if BJVM_ENABLE_FINALIZATION
+  // Object.<init> is empty. Replace it with Finalizer.register(Object) on the
+  // normal interpreter stack so the JDK's lock and thread scheduling still work.
+  if (receiver_method->is_ctor && !receiver_method->my_class->super_class && receiver->descriptor->has_finalizer) {
+    receiver_method = finalizer_registration(thread);
+    if (!receiver_method)
+      return RETVAL_EXCEPTION_THROWN;
+  }
+#endif
   ConsiderJitEntry(thread, receiver_method, sp - insn->args);
 
   stack_frame *invoked_frame = push_frame(thread, receiver_method, sp - insn->args, insn->args);
@@ -2023,6 +2117,10 @@ __attribute__((noinline)) void make_invokeitable_polymorphic_(bytecode_insn *ins
   inst->ic2 = (void *)inst->cp->methodref.resolved->itable_index;
 }
 
+// The first receiver class serves as a guard for the cached target.
+// Another class makes the guard fail. Rewrite the cache for a table
+// lookup and retry with exactly the same arguments. After the rewrite,
+// the meaning of each cache field follows the new instruction kind.
 static s64 invokeitable_vtable_monomorphic_impl_void(ARGS_VOID) {
   DEBUG_CHECK();
   obj_header *receiver = (sp - insn->args)->obj;
@@ -2123,6 +2221,11 @@ __attribute__((noinline)) static s64 invokedynamic_impl_void(ARGS_VOID) {
   DEBUG_CHECK();
   SPILL_VOID
 
+  // Until this instruction becomes invokecallsite, its GC-traced slot holds a cached failure.
+  if (insn->ic) {
+    raise_exception_object(thread, insn->ic);
+    return RETVAL_EXCEPTION_THROWN;
+  }
   cp_indy_info *indy = &insn->cp->indy_info;
   indy_resolve_t ctx = {};
   ctx.args.thread = thread;
@@ -2137,6 +2240,7 @@ __attribute__((noinline)) static s64 invokedynamic_impl_void(ARGS_VOID) {
   CHECK(fut.status == FUTURE_READY);
 
   if (thread->current_exception) {
+    insn->ic = thread->current_exception;
     return RETVAL_EXCEPTION_THROWN;
   }
 
@@ -2187,6 +2291,10 @@ static s64 invokecallsite_impl_void(ARGS_VOID) {
 }
 FORWARD_TO_NULLARY(invokecallsite)
 
+// Local indices have already been remapped to one slot per value.
+// Analysis records max_locals minus the remapped index in delta. The
+// frame header follows the locals, so subtract in units of stack_value.
+// Branch instructions reuse delta with a different unit.
 static stack_value *get_local(stack_frame *frame, bytecode_insn *inst) { return (stack_value *)frame - inst->delta; }
 
 /** Local variable accessors */
@@ -2370,6 +2478,10 @@ static s64 lconst_impl_void(ARGS_VOID) {
 }
 FORWARD_TO_NULLARY(lconst)
 
+// The analyser normalises the wide-value forms before dispatch. For
+// example, a pop2 consuming one long is rewritten to pop. Each handler
+// here works on internal slots. When a pop exposes an older value, the
+// destination's tos_before determines how to reload it.
 /** Stack manipulation instructions */
 
 static s64 pop_impl_void(ARGS_VOID) {
@@ -2694,6 +2806,10 @@ __attribute__((always_inline)) static s64 entry_notco_impl(vm_thread *thread, st
       tos_void = TOS_VOID,
     };
 
+    // The include lists the opcode and carrier pairs inlined into this
+    // switch. Other legal pairs go through the outlined call below. Keep
+    // return handlers separate because their s64 result can be any bit
+    // pattern, including a valid index in the switch.
     switch (handler_i) {
 
 #define INL(insn__, tos__)                                                                                             \
@@ -2770,6 +2886,10 @@ __attribute__((always_inline)) static s64 entry_notco_impl(vm_thread *thread, st
 }
 #endif
 
+// The first matching entry wins. Keep the throwing PC in the current
+// frame during the search. An exception that crossed a method boundary
+// is tested against the caller's saved invoke PC, including when that
+// invoke is the final instruction in a protected half-open range.
 static exception_table_entry *find_exception_handler(vm_thread *thread, stack_frame *frame, classdesc *exception_type) {
   DCHECK(is_interpreter_frame(frame));
 
@@ -2802,6 +2922,14 @@ static exception_table_entry *find_exception_handler(vm_thread *thread, stack_fr
 }
 
 // NOLINTNEXTLINE(misc-no-recursion)
+// A pending helper may suspend again, in which case its updated context
+// and wakeup replace the popped continuation. Once ready, decide whether
+// the helper completed the bytecode or only prepared it for execution.
+//
+// Monitor acquisition and signature-polymorphic calls complete the
+// instruction. Resolution installs an implementation to run at the same
+// PC. Fuel and debugger stops also retry the current PC. Reconstruct sp
+// from the matching incoming depth before exposing the next operand.
 static s64 async_resume_impl_void(ARGS_VOID) {
   // We need to pop (not peek) because if we re-enter this method, it'll need to pop its frame
   continuation_frame cont = *async_stack_pop(thread);
@@ -2887,6 +3015,10 @@ object get_sync_object(vm_thread *thread, stack_frame *frame) {
   return synchronized_on;
 }
 
+// Synchronisation belongs to frame entry, before bytecode zero or the
+// body of a native method. The acquire context survives contention.
+// SYNCHRONIZE_DONE prevents a later suspension within the method from
+// taking the same method monitor again.
 static bool do_entry_synchronization(future_t *fut, vm_thread *thread, stack_frame *frame, object synchronized_on) {
   bool already_tried = frame->synchronized_state == SYNCHRONIZE_IN_PROGRESS;
 
@@ -3121,6 +3253,10 @@ stack_value interpret_2(future_t *fut, vm_thread *thread, stack_frame *entry_fra
     if (current_frame == entry_frame) { // done with this chain of interpreter frames
       break;
     }
+    // The callee's first local overlaps the caller's first argument.
+    // The result replaces the outgoing arguments there. A void return
+    // exposes no new operand because the caller reconstructs sp from the
+    // next PC. Preserve the invoke PC until exception handling is ruled out.
     frame_beginning(current_frame)[0] = result;
 
     current_frame = thread->stack.top;
@@ -3136,7 +3272,10 @@ stack_value interpret_2(future_t *fut, vm_thread *thread, stack_frame *entry_fra
   return result;
 }
 
-/** Jump table definitions. Must be kept in sync with the enum order. */
+// Jump tables are indexed by decoded opcode within each incoming
+// carrier. Check all legal carrier combinations when adding a handler.
+// These tables serve native tail calls and the outlined Wasm path.
+// Inlining a pair in interpreter2-notco.inc is a separate choice.
 
 #define PAGE_ALIGN _Alignas(4096)
 

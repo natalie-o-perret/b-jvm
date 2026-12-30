@@ -307,8 +307,9 @@ typedef enum {
   CD_STATE_LINKAGE_ERROR = 0,
   CD_STATE_LOADED = 1,
   CD_STATE_LINKED = 2,
-  CD_STATE_INITIALIZING = 3,
-  CD_STATE_INITIALIZED = 4
+  CD_STATE_INITIALIZATION_ERROR = 3,
+  CD_STATE_INITIALIZING = 4,
+  CD_STATE_INITIALIZED = 5
 } classdesc_state;
 
 typedef struct bootstrap_method bootstrap_method;
@@ -343,6 +344,7 @@ typedef struct {
 
   field_descriptor *parsed_descriptor;
   cp_field *field;
+  void *linkage_error;
 } cp_field_info;
 
 typedef struct method_descriptor method_descriptor;
@@ -355,6 +357,7 @@ typedef struct {
 
   // The resolved method -- initially nullptr
   cp_method *resolved;
+  void *linkage_error;
 } cp_method_info;
 
 typedef struct {
@@ -841,6 +844,9 @@ typedef struct classdesc {
   access_flags access_flags;
   u8 dimensions;  // array types only
   bool is_hidden; // whether this is a hidden class (added in Java 15)
+#if BJVM_ENABLE_FINALIZATION
+  bool has_finalizer;
+#endif
 
   cp_class_info **interfaces;
   cp_field *fields;

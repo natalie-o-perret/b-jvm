@@ -1,4 +1,5 @@
 #include <natives-dsl.h>
+#include "objects.h"
 
 DECLARE_NATIVE("java/lang", ClassLoader, registerNatives, "()V") { return value_null(); }
 
@@ -7,7 +8,19 @@ DECLARE_NATIVE("java/lang", ClassLoader, findLoadedClass0, "(Ljava/lang/String;)
   heap_string read = AsHeapString(args[0].handle->obj, on_oom);
   exchange_slashes_and_dots((slice *)&read, hslc(read)); // TODO unjank
   classloader *cl = unmirror_classloader(thread->vm, obj->obj);
-  classdesc *cd = hash_table_lookup(&cl->loaded, read.chars, read.len);
+  classdesc *cd = hash_table_lookup(&cl->initiating, read.chars, read.len);
+  // Platform classes live in the flat runtime image. The JDK service loader
+  // asks the module's actual loader for them (Class.forName(Module, name)).
+  // Restrict delegation to packages that this exact loader owns.
+  if (!cd && (utf8_equals(obj->obj->descriptor->name, "jdk/internal/loader/ClassLoaders$AppClassLoader") ||
+              utf8_equals(obj->obj->descriptor->name, "jdk/internal/loader/ClassLoaders$PlatformClassLoader"))) {
+    module *owner = module_for_name(thread->vm, hslc(read));
+    if (owner && LoadFieldObject(owner->reflection_object, "java/lang/ClassLoader", "loader") == obj->obj) {
+      cd = bootstrap_lookup_class_impl(thread, hslc(read), false);
+      if (cd)
+        (void)hash_table_insert(&cl->initiating, read.chars, read.len, cd);
+    }
+  }
 
   free_heap_str(read);
   return (stack_value){.obj = cd ? (void *)get_class_mirror(thread, cd) : nullptr};

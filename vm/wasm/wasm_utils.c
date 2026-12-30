@@ -21,6 +21,8 @@ enum {
 static void *module_calloc(wasm_module *module, size_t size) { return arena_alloc(&module->arena, 1, size); }
 
 static void *module_copy(wasm_module *module, const void *src, int size) {
+  if (!size)
+    return nullptr;
   void *dest = module_calloc(module, size);
   memcpy(dest, src, size);
   return dest;
@@ -41,7 +43,10 @@ void write_byte(bytevector *ctx, int byte) {
 }
 
 // Write the bytes to the serialization context
-void write_slice(bytevector *ctx, const u8 *bytes, size_t len) { memcpy(arraddnptr(ctx->bytes, len), bytes, len); }
+void write_slice(bytevector *ctx, const u8 *bytes, size_t len) {
+  if (len)
+    memcpy(arraddnptr(ctx->bytes, len), bytes, len);
+}
 
 void write_u32(bytevector *ctx, u32 value) {
   u8 out[4];
@@ -223,6 +228,20 @@ u32 walk_to_find_label(expression_ser_ctx *ctx, wasm_expression *break_to) {
   return i;
 }
 
+// A block type is empty, a single scalar, or a signed function type index.
+// The type section is emitted after the code has registered all its types.
+static void write_block_type(wasm_module *module, bytevector *body, wasm_type type) {
+  const wasm_tuple_type *tuple = wasm_get_tuple_type(type);
+  if (tuple) {
+    if (tuple->types_len > 1) {
+      wasm_writeint(body, register_function_type(module, wasm_void(), type));
+      return;
+    }
+    type.val = tuple->types_len ? tuple->types[0] : WASM_TYPE_KIND_VOID;
+  }
+  write_byte(body, type.val == WASM_TYPE_KIND_VOID ? 0x40 : type.val);
+}
+
 void serialize_expression(expression_ser_ctx *ctx, bytevector *body, wasm_expression *expr) {
   switch (expr->kind) {
   case WASM_EXPR_KIND_DROP:
@@ -333,9 +352,7 @@ void serialize_expression(expression_ser_ctx *ctx, bytevector *body, wasm_expres
   }
   case WASM_EXPR_KIND_BLOCK: {
     write_byte(body, expr->block.is_loop ? 0x03 : 0x02);
-    // For now, all of our blocks are epsilon so just write 0x40 but we will
-    // need to do more advanced stuff soon
-    write_byte(body, 0x40);
+    write_block_type(ctx->module, body, expr->expr_type);
     expression_ser_ctx new_ctx = *ctx;
     new_ctx.associated_block = expr;
     new_ctx.prev_block_ctx = ctx;
@@ -348,7 +365,7 @@ void serialize_expression(expression_ser_ctx *ctx, bytevector *body, wasm_expres
   case WASM_EXPR_KIND_IF: {
     serialize_expression(ctx, body, expr->if_.condition);
     write_byte(body, 0x04);
-    write_byte(body, 0x40); // TODO add block types
+    write_block_type(ctx->module, body, expr->expr_type);
     expression_ser_ctx new_ctx = *ctx;
     new_ctx.associated_block = expr;
     new_ctx.prev_block_ctx = ctx;
@@ -418,8 +435,7 @@ void serialize_function_locals_and_code(bytevector *body, wasm_module *module, w
   expression_ser_ctx ctx = {module};
   ctx.enclosing = function;
   serialize_expression(&ctx, body, function->body);
-  // End function
-  write_byte(body, 0x00);
+  // Fallthrough returns the values on the operand stack.
   write_byte(body, 0x0B);
 }
 
@@ -504,12 +520,13 @@ wasm_type wasm_make_tuple(wasm_module *module, wasm_value_type *components, int 
     wasm_tuple_type *tuple = module->interned_result_types[i];
     if (tuple->types_len != length)
       continue;
-    if (memcmp(tuple->types, components, length * sizeof(wasm_value_type)) == 0)
+    if (!length || memcmp(tuple->types, components, length * sizeof(wasm_value_type)) == 0)
       return (wasm_type){.val = (uintptr_t)tuple};
   }
   wasm_tuple_type *tuple = module_calloc(module, sizeof(wasm_tuple_type) + length * sizeof(wasm_value_type));
   tuple->types_len = length;
-  memcpy(tuple->types, components, length * sizeof(wasm_value_type));
+  if (length)
+    memcpy(tuple->types, components, length * sizeof(wasm_value_type));
   arrput(module->interned_result_types, tuple);
   return (wasm_type){.val = (uintptr_t)tuple};
 }
@@ -767,13 +784,14 @@ void free_wasm_instantiation_result(wasm_instantiation_result *result) {
   for (int i = 0; i < arrlen(result->exports); ++i) {
     free_heap_str(result->exports[i].name);
 #ifdef EMSCRIPTEN
-    EM_ASM_({ removeFunction(wasmTable.get($0)); }, (intptr_t)result->exports[i].export_);
+    EM_ASM_({ removeFunction($0); }, (intptr_t)result->exports[i].export_);
 #endif
   }
+  arrfree(result->exports);
   free(result);
 }
 
-wasm_instantiation_result *wasm_instantiate_module(wasm_module *module, const char *debug_name) {
+wasm_instantiation_result *wasm_instantiate_module(wasm_module *module, [[maybe_unused]] const char *debug_name) {
   wasm_instantiation_result *result = calloc(1, sizeof(wasm_instantiation_result));
 #ifndef EMSCRIPTEN
   result->status = WASM_INSTANTIATION_FAIL;
@@ -788,23 +806,18 @@ wasm_instantiation_result *wasm_instantiate_module(wasm_module *module, const ch
           var module = new WebAssembly.Module(slice);
           var instance =
               new WebAssembly.Instance(module, {env : wasmExports, env2 : {memory : wasmMemory, table : wasmTable}});
-          let count = 0;
-          for (var exp in instance.exports)
-            count++;
-          require("fs").writeFileSync("debug/test" + UTF8ToString($2) + ".wasm", slice);
-          return addFunction(instance.exports.run, 'iiii');
+          return addFunction(instance.exports.run);
         } catch (e) {
-          // Exit Node.js
-          console.log(e);
-          require("fs").writeFileSync("debug/broken" + UTF8ToString($2) + ".wasm", slice);
-          process.exit(1);
+          // A rejected module must leave the interpreter available.
           return 0;
         }
       },
-      (intptr_t)serialized.bytes, (intptr_t)(serialized.bytes + arrlen(serialized.bytes)), (intptr_t)debug_name);
+      (intptr_t)serialized.bytes, (intptr_t)(serialized.bytes + arrlen(serialized.bytes)));
+  arrfree(serialized.bytes);
   if (ptr) {
     result->status = WASM_INSTANTIATION_SUCCESS;
     result->run = (void *)ptr;
+    wasm_push_export(result, "run", result->run);
   } else {
     result->status = WASM_INSTANTIATION_FAIL;
   }
@@ -838,7 +851,7 @@ wasm_type jvm_type_to_wasm(type_kind kind) {
   case TYPE_KIND_LONG:
     return wasm_int64();
   case TYPE_KIND_VOID:
-    [[fallthrough]];
+    return wasm_void();
   default:
     UNREACHABLE();
   }

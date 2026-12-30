@@ -152,7 +152,6 @@ typedef struct obj_header {
 
 typedef enum : u32 {
   IS_MARK_WORD = 1 << 0,
-  IS_REACHABLE = 1 << 1,
 } mark_word_flags;
 
 struct vm;
@@ -428,8 +427,9 @@ typedef struct vm {
   // name -> padding bytes)
   string_hash_table class_padding;
 
-  // Defined moules  (name -> module *)
+  // Modules own their descriptors. Package entries borrow them.
   string_hash_table modules;
+  string_hash_table module_packages;
 
   // Overrides for stdio (if nullptr, uses the default implementation)
   read_bytes read_stdin;
@@ -489,7 +489,10 @@ typedef struct vm {
 } vm;
 
 struct cached_classdescs *cached_classes(vm *vm);
-void remove_unsafe_allocation(vm *vm, void *allocation);
+// Use for native allocations that can outlive a scheduler yield. Held until
+// vm_free or teardown of their owning VM, whichever happens first.
+void *vm_malloc(vm *vm, size_t bytes);
+void vm_free(vm *vm, void *allocation);
 classloader *get_current_classloader(vm_thread *thread);
 
 // Java Module
@@ -500,7 +503,9 @@ typedef struct module {
   // TODO add exports, imports, yada yada
 } module;
 
-int define_module(vm *vm, slice module_name, obj_header *module);
+module *define_module(vm *vm, slice module_name, obj_header *mirror);
+void bind_module_packages(vm *vm);
+module *module_for_name(vm *vm, slice name);
 
 typedef struct {
   // Overrides for stdio (if nullptr, uses the default implementation)
