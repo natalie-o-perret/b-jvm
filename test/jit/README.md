@@ -1,4 +1,6 @@
-# Running the experimental JIT outside Emscripten
+# Testing the experimental Wasm JIT
+
+## Standalone emitter and frame guards
 
 On Linux with a GNU C23 compiler (tested with GCC 14) and Node 20 or
 newer, run the following from the repository root.
@@ -15,6 +17,18 @@ module. A JDK, Emscripten and an installed JavaScript package tree are
 unnecessary. The sanitised variant needs the compiler's ASan and UBSan
 runtimes. In a sandbox that prevents LeakSanitizer from inspecting processes,
 set `ASAN_OPTIONS=detect_leaks=0` for that run.
+
+The standalone tests generate two kinds of entry point. The typed entry has
+no interpreter frame, so it must reject code that needs a side exit. The
+frame entry has a 16-bit PC and arrays of eight-byte local and operand slots.
+It can transfer control at a specific instruction.
+
+The driver checks 63 compile-time rejections. One is an invalid opcode.
+For each of the 62 valid cases, [frames.mjs](frames.mjs) also executes the
+generated Wasm and checks the exit status and PC. These include unresolved
+constants, cached invocation shapes, a null receiver, a zero divisor and
+failed helper calls. Fourteen indexed array instructions run again with a
+non-null empty array to check bounds independently of the null guard.
 
 To inspect the exact tested bytes, supply a file name. Use Binaryen or WABT
 to convert them to text.
@@ -39,10 +53,35 @@ the control-flow graph and lowers a counted loop. Node runs the exported
 Wasm on six inputs, including a negative bound and an overflowing sum. The
 driver compares each result with the same class executed by `java`.
 
-Eleven other methods must fail compilation without a published function or
-JIT entry. They exercise division, remainder, array operations, allocation,
-exceptions, unresolved constants, casting and a method with a compilable
-prefix before a field write.
+Eleven other methods must fail **frameless** compilation without a published
+function or JIT entry. The separate [DeoptProbe.java](DeoptProbe.java)
+fixture exercises 16 frame methods. A loop with nested branches is compared
+against Java on nine inputs. The driver installs simulated class
+caches for allocation and casting, then checks successful completion, saved
+operands and locals, side effects, the loop budget and exceptions. An
+allocation callback overwrites both live copies of a reference to simulate
+a moving collector. The generated code must read the updated address for
+both its store and its subsequent load.
+
+## Interpreter handoff in Chromium
+
+Build the [browser bridge](../../js/test/README.md) with
+`-DBJVM_ENABLE_JIT=ON` added to the Emscripten CMake command. Set
+`BOVINE_BUILD`, `BOVINE_RUNTIME` and `BROWSER_EXECUTABLE` as for the normal
+bridge tests. Use `java` and `javac` from the same JDK.
+
+```sh
+node js/test/run.mjs --jit
+```
+
+The bridge warms the probe methods in Bovine and compares 16 results with
+OpenJDK. It checks changes in compiled entry, resumption and pending
+exception counters **for each call**. A purely interpreted run fails this
+test. The cases include a local catch handler, exception propagation to a
+caller, a mixed-type call after an array update and a loop that exhausts
+its budget. Restarting either of the latter two methods at PC zero would
+duplicate a visible update. Finally, 12,288 compiled allocations exceed
+the default 64 MiB heap while keeping an array live in a local and an operand.
 
 ## Adding a case
 
@@ -58,21 +97,8 @@ prefix before a field write.
 * Use `reject_instruction` for cached instructions that cannot occur in a
   freshly compiled class. Supply the incoming operand types in stack order.
   The letters `r`, `i`, `j`, `f` and `d` represent a reference, int, long,
-  float and double. Each case gets a fresh module so no rejected import or
-  local can leak into an accepted function.
-
-## What fallback means here
-
-The standalone cases cover unresolved operations, unsupported bytecodes,
-null checks, array and field operations, virtual receiver guards, indirect
-calls, exception checks and GC spill/reload helpers. They verify that
-compilation is abandoned before a method can be published. The checks
-construct the incoming stack summaries and inline caches directly.
-
-There is currently no runtime transfer back into a partially executed Java
-frame. The interpreter's `attempt_jit` returns immediately. In the backend,
-`deopt` marks the entire compilation as requiring the interpreter and
-`compile_bb` discards it. No generated guard is run in these fallback cases.
-Testing mid-method resumption would first require an interpreter handoff
-that restores the PC, typed operands and locals, publishes live GC roots,
-and preserves side effects that have already happened.
+  float and double. The rejected frameless method gets its own module.
+  The frame version is exported to Node for execution.
+* Add a `frame*` method to `DeoptProbe` to test decoded Java bytecode.
+  Exercise it in `frames.mjs`, warm the method before the browser check and
+  verify the relevant exit counter in [bridge.js](../../js/test/bridge.js).

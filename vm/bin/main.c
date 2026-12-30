@@ -42,7 +42,8 @@ classdesc *ffi_get_class(vm_thread *thr, const char *name) {
     return nullptr;
   initialize_class_t ctx = {.args = {thr, clazz}};
   future_t fut = initialize_class(&ctx);
-  DCHECK(fut.status == FUTURE_READY);
+  if (fut.status != FUTURE_READY || ctx._result || thr->current_exception)
+    return nullptr;
   return clazz;
 }
 

@@ -9,8 +9,8 @@ __attribute__((noinline)) void raise_exception_object(vm_thread *thread, obj_hea
 // Helper function to raise VM-generated exceptions. Pass in null_str() for the message if no message is desired.
 // Example usage:
 //   raise_vm_exception(thread, STR("java/lang/NullPointerException"), STR("Skill issue"));
-// Aborts if the exception class is not already initialized. If you're going to use an exception here, make sure
-// that you have the exception class put among the cached class descriptors.
+// Keep VM exception types in cached_classdescs.h. Missing types produce InternalError after boot,
+// or a startup diagnostic until Java exceptions are available. An existing exception is preserved.
 __attribute__((noinline)) int raise_vm_exception(vm_thread *thread, slice exception_name, slice msg_modified_utf8);
 
 // Helper function to raise VM-generated exceptions.

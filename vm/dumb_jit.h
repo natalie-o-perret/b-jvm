@@ -10,20 +10,17 @@
 
 #include <wasm/wasm_utils.h>
 
-typedef struct {
-  u16 *count;
-  int max_pc;
-} pc_to_oop_count;
+// A compiled method borrows the current interpreter frame. Only JIT_RETURN
+// finishes the frame. The other statuses preserve its decoded PC and all
+// live values for the interpreter or exception dispatcher.
+typedef enum { JIT_RETURN, JIT_RESUME, JIT_EXCEPTION } jit_status;
 
-typedef struct {
-  pc_to_oop_count pc_to_oops;
-  void *entry; // (vm_thread *, cp_method *, arg1, arg2 ...) -> double
+typedef int (*jit_frame_entry)(vm_thread *thread, stack_value *locals, stack_value *stack, u16 *pc);
+
+typedef struct dumb_jit_result {
+  jit_frame_entry entry;
   wasm_instantiation_result *instantiation;
 } dumb_jit_result;
-
-// Reads arguments from "args", calls the entry point and writes the return value to "result". Yielding is signaled
-// through the size of the async stack, and exceptions are signaled through thread->current_exception.
-typedef void (*jit_adapter_t)(void *entry, vm_thread *thread, stack_value *args, stack_value *result);
 
 typedef struct {
 

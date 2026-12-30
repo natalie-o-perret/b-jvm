@@ -317,7 +317,8 @@ typedef struct bootstrap_method bootstrap_method;
 typedef struct {
   classdesc *classdesc;
   slice name;
-  void *vm_object; // linkage error (todo) or resolved Class object
+  void *vm_object; // linkage error or resolved Class object
+  struct classdesc *referrer; // constant pool owner, including during superclass loading
 } cp_class_info;
 
 typedef struct cp_name_and_type {
@@ -791,10 +792,8 @@ typedef struct cp_method {
   // This method overrides a method in a superclass
   bool overrides;
 
-  void *jit_entry;    // if NULL, there's no way to call this function from JITed code D:
-  void *trampoline;   // if NULL, there's no way to call this function from the interpreter D:
-  bool jit_available; // whether jit_entry is NOT the interpreter entry but rather a JITed result
-  void *jit_info;
+  // The method owns its dynamic Wasm instance and table slot.
+  struct dumb_jit_result *jit_entry;
 } cp_method;
 
 int method_argc(const cp_method *method);
@@ -881,6 +880,9 @@ typedef struct classdesc {
   bytecode_insn **sigpoly_insns; // used to get GC roots to MethodTypes
 
   module *module;
+#if BJVM_JDK_VERSION == 23
+  struct module *legacy_image_base; // only for image classes missing a boot descriptor
+#endif
   classloader *classloader; // class loader which defined this class
   void *linkage_error;
 

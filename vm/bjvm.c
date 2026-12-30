@@ -11,6 +11,7 @@
 #include "analysis.h"
 #include "arrays.h"
 #include "objects.h"
+#include "modules.h"
 #include "util.h"
 #include <config.h>
 #include <exceptions.h>
@@ -40,18 +41,21 @@ DEFINE_ASYNC(init_cached_classdescs) {
 
   self->cached_classdescs = malloc(cached_classdesc_count * sizeof(classdesc *));
   if (!self->cached_classdescs) {
-    out_of_memory(args->thread);
     ASYNC_RETURN(-1);
   }
 
   for (self->i = 0; self->i < cached_classdesc_count; self->i++) {
     char const *name = cached_classdesc_paths[self->i];
-    self->cached_classdescs[self->i] = bootstrap_lookup_class(args->thread, str_to_utf8(name));
+    self->cached_classdescs[self->i] = bootstrap_lookup_class_impl(args->thread, str_to_utf8(name), false);
+    if (!self->cached_classdescs[self->i] || args->thread->current_exception) {
+      free(self->cached_classdescs);
+      ASYNC_RETURN(-1);
+    }
 
     AWAIT(initialize_class, args->thread, self->cached_classdescs[self->i]);
     int result = get_async_result(initialize_class);
     if (result != 0) {
-      free(self->cached_classdescs); // TODO this is not at all safe
+      free(self->cached_classdescs);
       ASYNC_RETURN(result);
     }
   }
@@ -471,6 +475,8 @@ struct native_Class *primitive_class_mirror(vm_thread *thread, type_kind prim_ki
 
 classdesc *make_primitive_classdesc(vm *vm, type_kind kind, const slice name) {
   classdesc *desc = calloc(1, sizeof(classdesc));
+  if (!desc)
+    return nullptr;
 
   desc->kind = CD_KIND_PRIMITIVE;
   desc->state = CD_STATE_INITIALIZED;
@@ -484,10 +490,10 @@ classdesc *make_primitive_classdesc(vm *vm, type_kind kind, const slice name) {
   return desc;
 }
 
-void vm_init_primitive_classes(vm_thread *thread) {
+static bool vm_init_primitive_classes(vm_thread *thread) {
   vm *vm = thread->vm;
   if (vm->primitive_classes[0])
-    return; // already initialized
+    return true; // already initialized
 
   vm->primitive_classes[TYPE_KIND_BOOLEAN] = make_primitive_classdesc(vm, TYPE_KIND_BOOLEAN, STR("boolean"));
   vm->primitive_classes[TYPE_KIND_BYTE] = make_primitive_classdesc(vm, TYPE_KIND_BYTE, STR("byte"));
@@ -502,21 +508,20 @@ void vm_init_primitive_classes(vm_thread *thread) {
   // Set up mirrors
   for (int i = 0; i < 9; ++i) {
     classdesc *desc = vm->primitive_classes[i];
+    if (!desc)
+      return false;
     desc->mirror = get_class_mirror(thread, desc);
+    if (!desc->mirror || thread->current_exception)
+      return false;
   }
+  return true;
 }
 
 static slice get_default_boot_cp() {
 #if HAVE_GETENV
   char *boot_cp = getenv("BOOT_CLASSPATH");
   if (boot_cp != nullptr && strlen(boot_cp) > 0) {
-    FILE *file = fopen(boot_cp, "r");
-    if (file == nullptr) {
-      fprintf(stderr, "Could not open BOOT_CLASSPATH %s: %s\n", boot_cp, strerror(errno));
-      exit(1);
-    }
-
-    fclose(file);
+    // Let init_classpath validate the path and report errors to the VM owner.
     return (slice){.len = strlen(boot_cp), .chars = boot_cp};
   }
 #endif
@@ -542,13 +547,23 @@ void free_classdesc(void *cd_) {
   free(cd);
 }
 
+// The bootstrap classpath holds the complete image. The Java mirror must
+// still report the loader selected by the JDK for a named platform module.
+static object mirror_loader(classdesc *cd) {
+  if (cd->module && cd->module->named)
+    return LoadFieldObject(cd->module->reflection_object, "java/lang/ClassLoader", "loader");
+  return cd->classloader->java_mirror;
+}
+
 static void assign_module(classdesc *cd, module *mod) {
   // Arrays have the same module as their element type, including mirrors
   // created before the boot layer was initialised.
   for (; cd; cd = cd->array_type) {
     cd->module = mod;
-    if (cd->mirror)
+    if (cd->mirror) {
       cd->mirror->module = mod->reflection_object;
+      cd->mirror->classLoader = mirror_loader(cd);
+    }
   }
 }
 
@@ -579,10 +594,8 @@ bool is_image_loader(obj_header *mirror) {
 }
 
 module *module_for_name(classloader *cl, slice name) {
-  u32 end = name.len;
-  while (end && name.chars[end - 1] != '/')
-    --end;
-  return end ? hash_table_lookup(&cl->module_packages, name.chars, (int)end - 1) : nullptr;
+  slice package = class_package(name);
+  return package.len ? hash_table_lookup(&cl->module_packages, package.chars, package.len) : nullptr;
 }
 
 // Some platform classes already have Class mirrors by the time the JDK
@@ -603,6 +616,7 @@ void bind_module_packages(classloader *cl) {
 module *define_module(vm *vm, classloader *cl, slice module_name, obj_header *module_) {
   module *mod = calloc(1, sizeof(module));
   mod->reflection_object = module_;
+  mod->named = !utf8_equals(module_name, "<unnamed>");
   (void)hash_table_insert(&cl->modules, module_name.chars, (int)module_name.len, mod);
   if (cl->is_bootstrap && utf8_equals(module_name, "java.base")) {
     existing_classes_are_javabase(vm, mod);
@@ -626,7 +640,9 @@ static vm *startup_error(vm_options options, const char *message) {
 
 vm *create_vm(const vm_options options) {
   u64 length = (u64)options.runtime_classpath.len + 1 + options.classpath.len;
-  if (length >= UINT32_MAX || !options.heap_size || options.heap_size > SIZE_MAX - 4095)
+  if ((options.classpath.len && !options.classpath.chars) ||
+      (options.runtime_classpath.len && !options.runtime_classpath.chars) ||
+      length >= UINT32_MAX || !options.heap_size || options.heap_size > SIZE_MAX - 4095)
     return startup_error(options, "Invalid classpath or heap size");
   vm *vm = calloc(1, sizeof(*vm));
   if (!vm)
@@ -650,6 +666,11 @@ vm *create_vm(const vm_options options) {
     free(vm);
     return nullptr;
   }
+#if BJVM_JDK_VERSION == 23
+  if (arrlen(vm->bootstrap_classpath.entries) &&
+      utf8_equals_utf8(options.runtime_classpath, hslc(vm->bootstrap_classpath.entries[0].name)))
+    vm->legacy_runtime_jar = vm->bootstrap_classpath.entries[0].jar;
+#endif
 
   vm->heap = aligned_alloc(4096, align_up(options.heap_size, 4096));
   if (!vm->heap) {
@@ -658,6 +679,12 @@ vm *create_vm(const vm_options options) {
     return startup_error(options, "Unable to allocate VM memory");
   }
   vm->application_classpath = options.classpath.len ? make_heap_str_from(options.classpath) : make_heap_str(0);
+  if (!vm->application_classpath.chars && options.classpath.len) {
+    free(vm->heap);
+    free_classpath(&vm->bootstrap_classpath);
+    free(vm);
+    return startup_error(options, "Unable to copy the application classpath");
+  }
   vm->inchoate_classes = make_hash_table(nullptr, 0.75, 16);
   vm->natives = make_hash_table(free_native_entries, 0.75, 16);
   vm->interned_strings = make_hash_table(nullptr, 0.75, 16);
@@ -669,6 +696,10 @@ vm *create_vm(const vm_options options) {
   vm->active_classloaders = nullptr;
 
   vm->bootstrap_classloader = calloc(1, sizeof(classloader));
+  if (!vm->bootstrap_classloader) {
+    free_vm(vm);
+    return startup_error(options, "Unable to allocate the bootstrap class loader");
+  }
   classloader_init(vm, vm->bootstrap_classloader, nullptr);
   arrput(vm->active_classloaders, vm->bootstrap_classloader);
 
@@ -749,10 +780,9 @@ void free_vm(vm *vm) {
   free_hash_table(vm->interned_strings);
   free_hash_table(vm->class_padding);
 
-  if (vm->primitive_classes[0]) {
-    for (int i = 0; i < 9; ++i) {
+  for (int i = 0; i < 9; ++i) {
+    if (vm->primitive_classes[i])
       free_classdesc(vm->primitive_classes[i]);
-    }
   }
 
   for (int i = 0; i < arrlen(vm->active_classloaders); ++i) {
@@ -840,221 +870,155 @@ stack_value get_field(obj_header *obj, cp_field *field) {
 //   - ADDRESS_SIZE0: The size in bytes of a pointer
 //   - PAGE_SIZE: The size in bytes of a memory page
 //   - UNALIGNED_ACCESS: Whether unaligned memory access is allowed
-static void init_unsafe_constants(vm_thread *thread) {
-  classdesc *UC = bootstrap_lookup_class(thread, STR("jdk/internal/misc/UnsafeConstants"));
-  DCHECK(UC, "UnsafeConstants class not found!");
-
+static bool init_unsafe_constants(vm_thread *thread) {
+  classdesc *UC = bootstrap_lookup_class_impl(thread, STR("jdk/internal/misc/UnsafeConstants"), false);
+  if (!UC)
+    return false;
   initialize_class_t ctx = {.args = {thread, UC}};
-  future_t init = initialize_class(&ctx);
-  CHECK(init.status == FUTURE_READY);
+  if (initialize_class(&ctx).status != FUTURE_READY || ctx._result || thread->current_exception)
+    return false;
 
   cp_field *address_size = field_lookup(UC, STR("ADDRESS_SIZE0"), STR("I")),
            *page_size = field_lookup(UC, STR("PAGE_SIZE"), STR("I")),
            *unaligned_access = field_lookup(UC, STR("UNALIGNED_ACCESS"), STR("Z"));
-
-  DCHECK(address_size && page_size && unaligned_access, "UnsafeConstants fields not found!");
+  if (!address_size || !page_size || !unaligned_access)
+    return false;
   set_static_field(address_size, (stack_value){.i = sizeof(void *)});
-  set_static_field(page_size, (stack_value){.i = 4096}); // ;)
+  set_static_field(page_size, (stack_value){.i = 4096});
   set_static_field(unaligned_access, (stack_value){.i = 1});
+  return true;
 }
 
-#define PROFILE_STARTUP 0 // if 1, prints out profiler data for startup
+// The embedder owns the error stream even before java.lang.System exists.
+// Never enter the interpreter to format a failure in a half-built VM.
+void vm_report_error(vm *machine, const char *message) {
+  if (machine->write_stderr)
+    machine->write_stderr((char *)message, (int)strlen(message), machine->stdio_override_param);
+  else
+    fprintf(stderr, "%s\n", message);
+}
+
+static vm_thread *thread_failure(vm_thread *thr, const char *stage, bool boot) {
+  char message[512];
+  slice cause = thr->current_exception ? thr->current_exception->descriptor->name : STR("initialisation failed");
+  snprintf(message, sizeof(message), "Cannot start %s at %s: %.*s", boot ? "VM" : "thread", stage, fmt_slice(cause));
+  if (boot)
+    thr->vm->startup_failed = true;
+  vm_report_error(thr->vm, message);
+  // A boot phase may already have scheduled Java work. The embedding
+  // application must dispose the failed VM, including its scheduler, together.
+  if (!boot) {
+    if (thr->thread_obj)
+      thr->thread_obj->eetop = 0;
+    free_thread(thr);
+  }
+  return nullptr;
+}
+
+static vm_thread *allocate_thread(vm *machine, thread_options options) {
+  if (!machine || machine->startup_failed)
+    return nullptr;
+  vm_thread *thr = calloc(1, sizeof(*thr));
+  if (thr && options.stack_space) {
+    thr->vm = machine;
+    thr->stack.frame_buffer_capacity = options.stack_space;
+    thr->stack.frame_buffer = calloc(1, options.stack_space);
+    thr->handles_capacity = 200;
+    thr->handles = calloc(thr->handles_capacity, sizeof(handle));
+    thr->stack.async_call_stack = calloc(1, 0x20);
+    if (thr->stack.frame_buffer && thr->handles && thr->stack.async_call_stack) {
+      thr->stack.frame_buffer_end = thr->stack.frame_buffer + options.stack_space;
+      thr->js_jit_enabled = options.js_jit_enabled;
+      thr->tid = machine->next_tid++;
+      arrput(machine->active_threads, thr);
+      return thr;
+    }
+    free(thr->stack.frame_buffer);
+    free(thr->handles);
+    free(thr->stack.async_call_stack);
+  }
+  free(thr);
+  vm_report_error(machine, "Unable to allocate VM thread or stack");
+  return nullptr;
+}
+
+static bool reserve_thread_errors(vm_thread *thr) {
+  thr->out_of_mem_error = new_object(thr, cached_classes(thr->vm)->oom_error);
+  if (!thr->out_of_mem_error)
+    return false;
+  thr->stack_overflow_error = new_object(thr, cached_classes(thr->vm)->stack_overflow_error);
+  return thr->stack_overflow_error != nullptr;
+}
 
 vm_thread *create_main_thread(vm *vm, thread_options options) {
-  vm_thread *thr = calloc(1, sizeof(vm_thread));
-  arrput(vm->active_threads, thr);
-
-  thr->vm = vm;
-  thr->stack.frame_buffer = calloc(1, thr->stack.frame_buffer_capacity = options.stack_space);
-  thr->stack.frame_buffer_end = thr->stack.frame_buffer + options.stack_space;
-  thr->js_jit_enabled = options.js_jit_enabled;
-  constexpr int HANDLES_CAPACITY = 200; // expand this as necessary for the VM to run
-  thr->handles = calloc(1, sizeof(handle) * HANDLES_CAPACITY);
-  thr->handles_capacity = HANDLES_CAPACITY;
-
-  thr->stack.async_call_stack = calloc(1, 0x20);
-  thr->tid = vm->next_tid++;
-
-  bool initializing = !vm->vm_initialized;
-
-#if PROFILE_STARTUP
-  profiler *prof = launch_profiler(thr);
-#endif
-
-  if (initializing) {
+  vm_thread *thr = allocate_thread(vm, options);
+  if (!thr)
+    return nullptr;
+  bool boot = !vm->vm_initialized;
+  if (boot) {
     vm->vm_initialized = true;
-
-    vm_init_primitive_classes(thr);
-    init_unsafe_constants(thr);
-
+    if (!vm_init_primitive_classes(thr))
+      return thread_failure(thr, "java/lang/Class", true);
+    if (!init_unsafe_constants(thr))
+      return thread_failure(thr, "jdk/internal/misc/UnsafeConstants", true);
     init_cached_classdescs_t init = {.args = {thr}};
-    future_t result = init_cached_classdescs(&init);
-    CHECK(result.status == FUTURE_READY);
+    if (init_cached_classdescs(&init).status != FUTURE_READY || init._result || thr->current_exception)
+      return thread_failure(thr, init.i < cached_classdesc_count ? cached_classdesc_paths[init.i] : "bootstrap", true);
   }
+  if (!reserve_thread_errors(thr))
+    return thread_failure(thr, "preallocating exceptions", boot);
 
-  // Pre-allocate OOM and stack overflow errors
-  thr->out_of_mem_error = new_object(thr, cached_classes(vm)->oom_error);
-  thr->stack_overflow_error = new_object(thr, cached_classes(vm)->stack_overflow_error);
-
-  handle *java_thread = make_handle(thr, new_object(thr, cached_classes(vm)->thread));
-#define java_thr ((struct native_Thread *)java_thread->obj)
-  thr->thread_obj = java_thr;
-
-  java_thr->eetop = (s64)(uintptr_t)thr;
+  // The thread object is a GC root once registered on the native thread.
+  thr->thread_obj = (void *)new_object(thr, cached_classes(vm)->thread);
+  if (!thr->thread_obj)
+    return thread_failure(thr, "java/lang/Thread", boot);
+  thr->thread_obj->eetop = (s64)(uintptr_t)thr;
   object name = MakeJStringFromCString(thr, "main", true);
-  java_thr->name = name;
-
-  // Call (Ljava/lang/ThreadGroup;Ljava/lang/String;)V
+  if (!name || thr->current_exception)
+    return thread_failure(thr, "thread name", boot);
+  thr->thread_obj->name = name;
   cp_method *make_thread = method_lookup(cached_classes(vm)->thread, STR("<init>"),
                                          STR("(Ljava/lang/ThreadGroup;Ljava/lang/String;)V"), false, false);
+  obj_header *group = options.thread_group ? options.thread_group : get_main_thread_group(thr);
+  if (!make_thread || !group || thr->current_exception)
+    return thread_failure(thr, "java/lang/ThreadGroup", boot);
+  call_interpreter_synchronous(thr, make_thread, (stack_value[]){{.obj = (void *)thr->thread_obj}, {.obj = group},
+                                                                 {.obj = thr->thread_obj->name}});
+  if (thr->current_exception)
+    return thread_failure(thr, "java/lang/Thread.<init>", boot);
 
-  obj_header *main_thread_group = options.thread_group;
-  if (!main_thread_group) {
-    main_thread_group = get_main_thread_group(thr);
-  }
-
-  call_interpreter_synchronous(
-      thr, make_thread,
-      (stack_value[]){{.obj = (void *)java_thr}, {.obj = main_thread_group}, {.obj = java_thr->name}});
-
-#undef java_thr
-  drop_handle(thr, java_thread);
-
-  if (initializing) {
-    slice const phases[3] = {STR("initPhase1"), STR("initPhase2"), STR("initPhase3")};
-    slice const signatures[3] = {STR("()V"), STR("(ZZ)I"), STR("()V")};
-
-    cp_method *method;
-    stack_value ret;
-    for (unsigned i = 0; i < sizeof(phases) / sizeof(*phases); ++i) {
-      method = method_lookup(cached_classes(vm)->system, phases[i], signatures[i], false, false);
-      DCHECK(method);
+  if (boot) {
+    const char *phases[] = {"initPhase1", "initPhase2", "initPhase3"};
+    for (int i = 0; i < 3; ++i) {
+      slice signature = i == 1 ? STR("(ZZ)I") : STR("()V");
+      cp_method *method = method_lookup(cached_classes(vm)->system, str_to_utf8(phases[i]), signature, false, false);
+      if (!method)
+        return thread_failure(thr, phases[i], true);
       stack_value args[2] = {{.i = 1}, {.i = 1}};
-      call_interpreter_synchronous(thr, method, args); // void methods, no result
-
-      if (thr->current_exception) {
-        // Failed to initialize
-        method = method_lookup(thr->current_exception->descriptor, STR("getMessage"), STR("()Ljava/lang/String;"), true,
-                               true);
-        DCHECK(method);
-
-        stack_value get_message_args[] = {{.obj = thr->current_exception}};
-        stack_value obj = call_interpreter_synchronous(thr, method, get_message_args);
-        heap_string message;
-        if (obj.obj) {
-          CHECK(read_string_to_utf8(thr, &message, obj.obj) == 0);
-        }
-        printf("Error in init phase %.*s: %.*s, %s\n", fmt_slice(thr->current_exception->descriptor->name),
-               fmt_slice(phases[i]), obj.obj ? message.chars : "no message");
-        abort();
-      }
-
-      method = method_lookup(cached_classes(vm)->system, STR("getProperty"),
-                             STR("(Ljava/lang/String;)Ljava/lang/String;"), false, false);
-      DCHECK(method);
-      stack_value args2[1] = {{.obj = (void *)MakeJStringFromCString(thr, "java.home", true)}};
-      ret = call_interpreter_synchronous(thr, method, args2); // returns a String
-
-      heap_string java_home;
-      CHECK(read_string_to_utf8(thr, &java_home, ret.obj) == 0);
-      free_heap_str(java_home);
+      stack_value result = call_interpreter_synchronous(thr, method, args);
+      if (thr->current_exception || vm->startup_failed || (i == 1 && result.i != 0))
+        return thread_failure(thr, phases[i], true);
     }
-
-    vm->vm_initialized = true;
+    vm->module_system_ready = true;
   }
-
-#if PROFILE_STARTUP
-  char *profiler_data = read_profiler(prof);
-  if (profiler_data) {
-    printf("Profiler data: %s\n", profiler_data);
-    free(profiler_data);
-  }
-#endif
-
-  thr->current_exception = nullptr;
   return thr;
 }
 
+// Java's Thread.start always runs on an existing, initialised thread.
+// It must neither repeat System boot nor change the module readiness flag.
 vm_thread *create_vm_thread(vm *vm, vm_thread *creator_thread, struct native_Thread *thread_obj,
                             thread_options options) {
   handle *java_thread = make_handle(creator_thread, (obj_header *)thread_obj);
-
-  vm_thread *thr = calloc(1, sizeof(vm_thread));
-  arrput(vm->active_threads, thr);
-
-  thr->vm = vm;
-  thr->stack.frame_buffer = calloc(1, thr->stack.frame_buffer_capacity = options.stack_space);
-  thr->stack.frame_buffer_end = thr->stack.frame_buffer + options.stack_space;
-  thr->js_jit_enabled = options.js_jit_enabled;
-  const int HANDLES_CAPACITY = 200;
-  thr->handles = calloc(1, sizeof(handle) * HANDLES_CAPACITY);
-  thr->handles_capacity = HANDLES_CAPACITY;
-
-  thr->stack.async_call_stack = calloc(1, 0x20);
-  thr->tid = vm->next_tid++;
-
-  bool initializing = !vm->vm_initialized;
-
-  if (initializing) {
-    vm->vm_initialized = true;
-
-    vm_init_primitive_classes(thr);
-    init_unsafe_constants(thr);
-
-    init_cached_classdescs_t init = {.args = {thr}};
-    future_t result = init_cached_classdescs(&init);
-    CHECK(result.status == FUTURE_READY);
+  vm_thread *thr = allocate_thread(vm, options);
+  if (thr && !reserve_thread_errors(thr)) {
+    free_thread(thr);
+    thr = nullptr;
   }
-
-  // Pre-allocate OOM and stack overflow errors
-  thr->out_of_mem_error = new_object(thr, cached_classes(vm)->oom_error);
-  thr->stack_overflow_error = new_object(thr, cached_classes(vm)->stack_overflow_error);
-
-  thr->thread_obj = (struct native_Thread *)java_thread->obj;
+  if (thr)
+    thr->thread_obj = (struct native_Thread *)java_thread->obj;
+  else
+    out_of_memory(creator_thread);
   drop_handle(creator_thread, java_thread);
-
-  if (initializing) {
-    slice const phases[3] = {STR("initPhase1"), STR("initPhase2"), STR("initPhase3")};
-    slice const signatures[3] = {STR("()V"), STR("(ZZ)I"), STR("()V")};
-
-    cp_method *method;
-    stack_value ret;
-    for (size_t i = 0; i < sizeof(phases) / sizeof(*phases); i++) {
-      method = method_lookup(cached_classes(vm)->system, phases[i], signatures[i], false, false);
-      DCHECK(method);
-      stack_value args[2] = {{.i = 1}, {.i = 1}};
-      call_interpreter_synchronous(thr, method, args); // void methods, no result
-
-      if (thr->current_exception) {
-        // Failed to initialize
-        method = method_lookup(thr->current_exception->descriptor, STR("getMessage"), STR("()Ljava/lang/String;"), true,
-                               true);
-        DCHECK(method);
-
-        stack_value get_message_args[] = {{.obj = thr->current_exception}};
-        stack_value obj = call_interpreter_synchronous(thr, method, get_message_args);
-        heap_string message;
-        if (obj.obj) {
-          CHECK(read_string_to_utf8(thr, &message, obj.obj) == 0);
-        }
-        fprintf(stderr, "Error in init phase %.*s: %.*s, %s\n", fmt_slice(thr->current_exception->descriptor->name),
-                fmt_slice(phases[i]), obj.obj ? message.chars : "no message");
-        abort();
-      }
-
-      method = method_lookup(cached_classes(vm)->system, STR("getProperty"),
-                             STR("(Ljava/lang/String;)Ljava/lang/String;"), false, false);
-      DCHECK(method);
-      stack_value args2[1] = {{.obj = (void *)MakeJStringFromCString(thr, "java.home", true)}};
-      ret = call_interpreter_synchronous(thr, method, args2); // returns a String
-
-      heap_string java_home;
-      CHECK(read_string_to_utf8(thr, &java_home, ret.obj) == 0);
-      free_heap_str(java_home);
-    }
-  }
-
-  thr->current_exception = nullptr;
   return thr;
 }
 
@@ -1233,13 +1197,12 @@ static classdesc *get_DMH_class(vm_thread *thread) {
   // It'd be nice to load this in the cache, but one of the transitive <clinit> depends on System.getProperties, which
   // isn't available early in VM boot
   classdesc *c = bootstrap_lookup_class(thread, STR("java/lang/invoke/DirectMethodHandle"));
+  if (!c || thread->current_exception)
+    return nullptr;
   thread->stack.synchronous_depth++;
   AWAIT_READY(initialize_class, thread, c);
   thread->stack.synchronous_depth--;
-  if (unlikely(thread->current_exception)) {
-    UNREACHABLE("Exception thrown while loading DirectMethodHandle");
-  }
-  return c;
+  return thread->current_exception ? nullptr : c;
 }
 
 DEFINE_ASYNC(resolve_mh_vh) {
@@ -1258,12 +1221,21 @@ DEFINE_ASYNC(resolve_mh_vh) {
   f = info->reference->field.field;
 
   classdesc *DirectMethodHandle = get_DMH_class(thread);
+  if (!DirectMethodHandle)
+    ASYNC_RETURN(nullptr);
   classdesc *MemberName = cached_classes(thread->vm)->member_name;
-  handle *member = make_handle(thread, new_object(thread, MemberName));
+  object member_obj = new_object(thread, MemberName);
+  if (!member_obj)
+    ASYNC_RETURN(nullptr);
+  handle *member = make_handle(thread, member_obj);
   cp_method *make_member = method_lookup(MemberName, STR("<init>"), STR("(Ljava/lang/reflect/Field;)V"), false, false);
 
   call_interpreter_synchronous(thread, make_member,
                                (stack_value[]){{.obj = (void *)member->obj}, {.obj = (void *)f->reflection_field}});
+  if (thread->current_exception) {
+    drop_handle(thread, member);
+    ASYNC_RETURN(nullptr);
+  }
 
   cp_method *make = method_lookup(DirectMethodHandle, STR("make"),
                                   STR("(Ljava/lang/invoke/MemberName;)Ljava/lang/"
@@ -1284,8 +1256,11 @@ DEFINE_ASYNC(resolve_mh_invoke) {
 #define m (self->m)
 
   cp_method_info *method = &info->reference->methodref;
-  resolve_class(thread, method->class_info);
+  if (resolve_class(thread, method->class_info))
+    ASYNC_RETURN(nullptr);
   AWAIT(initialize_class, thread, info->reference->methodref.class_info->classdesc);
+  if (thread->current_exception)
+    ASYNC_RETURN(nullptr);
   method = &info->reference->methodref; // reload because of the AWAIT
 
   m = method_lookup(method->class_info->classdesc, method->nat->name, method->nat->descriptor, true, true);
@@ -1303,7 +1278,10 @@ DEFINE_ASYNC(resolve_mh_invoke) {
 
   if (thread->current_exception)
     ASYNC_RETURN(nullptr);
-  member = make_handle(thread, new_object(thread, MemberName));
+  object member_obj = new_object(thread, MemberName);
+  if (!member_obj)
+    ASYNC_RETURN(nullptr);
+  member = make_handle(thread, member_obj);
   bool is_ctor = MH_KIND_NEW_INVOKE_SPECIAL == info->handle_kind;
   cp_method *make_member = method_lookup(
       MemberName, STR("<init>"),
@@ -1317,6 +1295,10 @@ DEFINE_ASYNC(resolve_mh_invoke) {
   }
 
   classdesc *DirectMethodHandle = get_DMH_class(thread);
+  if (!DirectMethodHandle) {
+    drop_handle(thread, member);
+    ASYNC_RETURN(nullptr);
+  }
   cp_method *make = method_lookup(DirectMethodHandle, STR("make"),
                                   STR("(Ljava/lang/invoke/MemberName;)Ljava/lang/"
                                       "invoke/DirectMethodHandle;"),
@@ -1400,9 +1382,15 @@ int check_permitted_subclasses(vm_thread *thread, slice name, cp_class_info *sup
     // "Otherwise, if the class named as the direct superclass of C has a PermittedSubclasses attribute (§4.7.31) and
     // any of the following is true, derivation throws an IncompatibleClassChangeError:"
 
-    // - The superclass is in a different run-time module than C TODO
-    // "C does not have its ACC_PUBLIC flag set (§4.1) and the superclass is in a different run-time package than C
-    // (§5.3)." TODO
+    classdesc *child = super_class->referrer;
+    classdesc *parent = super_class->classdesc;
+    if (thread->vm->module_system_ready && child &&
+        (child->module != parent->module ||
+         (!(child->access_flags & ACCESS_PUBLIC) &&
+          !utf8_equals_utf8(class_package(child->name), class_package(parent->name))))) {
+      raise_incompatible_class_change_error(thread, name);
+      return 1;
+    }
 
     // "No entry in the classes array of the superclass's PermittedSubclasses attribute refers to a class or interface
     // with the name N."
@@ -1431,8 +1419,8 @@ classdesc *define_class(vm_thread *thread, classloader *cl, slice chars, const u
   return define_named_class(thread, cl, chars, classfile_bytes, classfile_len, false);
 }
 
-classdesc *define_named_class(vm_thread *thread, classloader *cl, slice chars, const u8 *classfile_bytes,
-                              size_t classfile_len, bool hidden) {
+static classdesc *define_named_class_impl(vm_thread *thread, classloader *cl, slice chars, const u8 *classfile_bytes,
+                                          size_t classfile_len, bool hidden, [[maybe_unused]] module *legacy_image_base) {
   vm *vm = thread->vm;
   classdesc *class = calloc(1, sizeof(classdesc));
 
@@ -1461,6 +1449,28 @@ classdesc *define_named_class(vm_thread *thread, classloader *cl, slice chars, c
     raise_vm_exception(thread, STR("java/lang/LinkageError"), STR("Class already defined"));
     goto error_2;
   }
+
+  // The referrer must already have an identity when resolving its parents.
+  class->kind = CD_KIND_ORDINARY;
+  class->classloader = cl;
+
+#if BJVM_JDK_VERSION == 23
+  class->legacy_image_base = legacy_image_base;
+#endif
+  module *owner = module_for_name(cl, chars);
+  if (!owner && !cl->is_bootstrap && is_image_loader(cl->java_mirror)) {
+    // Hidden classes can be defined directly by the platform or application
+    // loader even when the host was initially read from the flat image.
+    module *image = module_for_name(vm->bootstrap_classloader, chars);
+    if (image && LoadFieldObject(image->reflection_object, "java/lang/ClassLoader", "loader") == cl->java_mirror)
+      owner = image;
+  }
+  if (owner)
+    class->module = owner;
+  else if (cl == vm->bootstrap_classloader && !vm->module_system_ready && is_builtin_class(chars))
+    class->module = get_module(cl, STR("java.base"));
+  else
+    class->module = get_unnamed_module(thread, cl);
 
   // 3. If C has a direct superclass, the symbolic reference from C to its
   // direct superclass is resolved using the algorithm of §5.4.3.1.
@@ -1525,18 +1535,7 @@ classdesc *define_named_class(vm_thread *thread, classloader *cl, slice chars, c
     }
   }
 
-  class->kind = CD_KIND_ORDINARY;
-  class->classloader = cl;
   class->self->classdesc = class;
-
-  module *owner = module_for_name(cl, chars);
-  if (owner)
-    class->module = owner;
-  else if (cl == vm->bootstrap_classloader && is_builtin_class(chars))
-    class->module = get_module(cl, STR("java.base"));
-  else
-    class->module = get_unnamed_module(thread, cl);
-
   // "The Java Virtual Machine marks C as having L as its defining class loader and records that L is an initiating
   // loader of C."
   (void)hash_table_insert(&cl->loaded, chars.chars, (int)chars.len, class);
@@ -1569,6 +1568,11 @@ void dump_trace(vm_thread *thread) {
 }
 
 // NOLINTNEXTLINE(misc-no-recursion)
+classdesc *define_named_class(vm_thread *thread, classloader *cl, slice chars, const u8 *classfile_bytes,
+                              size_t classfile_len, bool hidden) {
+  return define_named_class_impl(thread, cl, chars, classfile_bytes, classfile_len, hidden, nullptr);
+}
+
 static classdesc *bootstrap_load_class_from_fs(vm_thread *thread, slice chars) {
   // e.g. "java/lang/Object.class"
   const slice cf_ending = STR(".class");
@@ -1584,7 +1588,20 @@ static classdesc *bootstrap_load_class_from_fs(vm_thread *thread, slice chars) {
     return nullptr;
   }
 
-  classdesc *class = define_bootstrap_class(thread, chars, bytes, cf_len);
+  classloader *cl = thread->vm->bootstrap_classloader;
+  module *legacy_image_base = nullptr;
+#if BJVM_JDK_VERSION == 23
+  // The legacy image has only java.base in lib/modules but ships additional
+  // JDK classes in the runtime JAR. Keep their existing unnamed identity,
+  // but record provenance for references back into that one image module.
+  // Never infer ownership from a package name or a user classpath entry.
+  mapped_jar *jar = thread->vm->legacy_runtime_jar;
+  if (jar && thread->vm->module_system_ready && cl->modules.entries_count == 2 &&
+      get_module(cl, STR("<unnamed>")) && !module_for_name(cl, chars) &&
+      hash_table_contains(&jar->entries, filename.chars, filename.len))
+    legacy_image_base = get_module(cl, STR("java.base"));
+#endif
+  classdesc *class = define_named_class_impl(thread, cl, chars, bytes, cf_len, false, legacy_image_base);
   free(bytes);
   return class;
 }
@@ -1672,10 +1689,11 @@ DEFINE_ASYNC(lookup_class) {
       ASYNC_RETURN(nullptr);
     }
 
-    // If the file is ClassNotFoundException, abort to avoid stack overflow
+    // A missing exception class cannot report its own absence recursively.
     if (utf8_equals(classname, "java/lang/ClassNotFoundException")) {
-      printf("Could not find class %.*s\n", fmt_slice(classname));
-      abort();
+      vm_report_error(thread->vm, "Missing java/lang/ClassNotFoundException in the runtime image");
+      thread->vm->startup_failed = true;
+      ASYNC_RETURN(nullptr);
     }
 
     if (thread->current_exception == nullptr) { // let any existing exception propagate
@@ -1716,8 +1734,10 @@ classdesc *bootstrap_lookup_class(vm_thread *thread, const slice name) {
 void out_of_memory(vm_thread *thread) {
   thread->current_exception = nullptr; // ignore the currently propagating exception
 
-  obj_header *oom = thread->out_of_mem_error;
-  raise_exception_object(thread, oom);
+  if (thread->out_of_mem_error)
+    raise_exception_object(thread, thread->out_of_mem_error);
+  else
+    vm_report_error(thread->vm, "Out of memory while starting a VM thread");
 }
 
 void *bump_allocate(vm_thread *thread, size_t bytes) {
@@ -1730,7 +1750,9 @@ void *bump_allocate(vm_thread *thread, size_t bytes) {
   bytes = align_up(bytes, 8);
   DCHECK(vm->heap_used % 8 == 0);
   if (bytes > vm->heap_capacity - vm->heap_used) {
-    major_gc(thread->vm);
+    // The collector relies on the bootstrap class table for reference processing.
+    if (vm->_cached_classdescs)
+      major_gc(vm);
     if (bytes > vm->heap_capacity - vm->heap_used) {
       out_of_memory(thread);
       return nullptr;
@@ -2038,7 +2060,12 @@ int resolve_class_impl(vm_thread *thread, cp_class_info *info, classloader *load
     return -1;
   }
 
-  // TODO check that the class is accessible
+  // Preserve failed symbolic resolutions even if the layer is changed later.
+  if (check_class_access(thread, info->referrer, info->classdesc)) {
+    info->classdesc = nullptr;
+    info->vm_object = thread->current_exception;
+    return -1;
+  }
 
   return 0;
 }
@@ -2054,8 +2081,9 @@ classloader *get_current_classloader(vm_thread *thread) {
 // TODO make this async
 // NOLINTNEXTLINE(misc-no-recursion)
 int resolve_class(vm_thread *thread, cp_class_info *info) {
-  classloader *loader = get_current_classloader(thread);
-  DCHECK(loader); // Need to find
+  // Reflection can resolve another class's pool from java.lang.Class.
+  classloader *loader = info->referrer ? info->referrer->classloader : get_current_classloader(thread);
+  DCHECK(loader);
   return resolve_class_impl(thread, info, loader);
 }
 
@@ -2211,16 +2239,17 @@ struct native_Class *get_class_mirror(vm_thread *thread, classdesc *cd) {
   if (cd->mirror)
     return cd->mirror;
 
-  classdesc *java_lang_Class = bootstrap_lookup_class(thread, STR("java/lang/Class"));
+  classdesc *java_lang_Class = bootstrap_lookup_class_impl(thread, STR("java/lang/Class"), false);
+  if (!java_lang_Class)
+    return nullptr;
   initialize_class_t init = {.args = {thread, java_lang_Class}};
   future_t klass_init_state = initialize_class(&init);
-  CHECK(klass_init_state.status == FUTURE_READY);
-  if (init._result) {
-    // TODO raise exception
-    UNREACHABLE();
-  }
+  if (klass_init_state.status != FUTURE_READY || init._result)
+    return nullptr;
 
   cd->mirror = (void *)new_object(thread, java_lang_Class);
+  if (!cd->mirror)
+    return nullptr;
   handle *cm_handle = make_handle(thread, (void *)cd->mirror);
 
 #define class_mirror ((struct native_Class *)cm_handle->obj)
@@ -2238,7 +2267,7 @@ struct native_Class *get_class_mirror(vm_thread *thread, classdesc *cd) {
     }
     object componentType = cd->one_fewer_dim ? (void *)get_class_mirror(thread, cd->one_fewer_dim) : nullptr;
     class_mirror->componentType = componentType;
-    class_mirror->classLoader = cd->classloader->java_mirror;
+    class_mirror->classLoader = mirror_loader(cd);
   }
   struct native_Class *result = class_mirror;
   drop_handle(thread, cm_handle);
@@ -2601,7 +2630,8 @@ DEFINE_ASYNC(resolve_indy_static_argument) {
   }
 
   if (ent->kind == CP_KIND_CLASS) {
-    resolve_class(thread, &ent->class_info);
+    if (resolve_class(thread, &ent->class_info))
+      ASYNC_RETURN((stack_value){0});
     ASYNC_RETURN((stack_value){.obj = (void *)get_class_mirror(thread, ent->class_info.classdesc)});
   }
 
@@ -2817,9 +2847,11 @@ obj_header *get_main_thread_group(vm_thread *thread) {
     classdesc *ThreadGroup = cached_classes(vm)->thread_group;
     cp_method *init = method_lookup(ThreadGroup, STR("<init>"), STR("()V"), false, false);
 
-    DCHECK(init);
-
+    if (!init)
+      return nullptr;
     obj_header *thread_group = new_object(thread, ThreadGroup);
+    if (!thread_group)
+      return nullptr;
     vm->main_thread_group = thread_group;
     stack_value args[1] = {(stack_value){.obj = thread_group}};
     call_interpreter_synchronous(thread, init, args); // ThreadGroup constructor doesn't do much

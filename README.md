@@ -62,14 +62,18 @@ Message me on Discord if you are interested in collaborating: forevermilk#0001. 
 
 ## Notes to self
 
-### JITing to WebAssembly
+### Experimental WebAssembly JIT
 
-- General method signature: `return_t (*compiled)(bjvm_thread *thread, bjvm_cp_method *method, ...args)`
-- Generated on the fly for each argument types/return type combination
-- Trampolines between interpreter and JIT code (either pre-generated or generated at runtime)
-- Method is responsible for setting up its own stack frame and in the case of de-opt or interruption, generating all interpreter stack frames
-- Methods which are not compiled will have a generated implementation that delegates appropriately to the interpreter
+Rebuild from source with `-DBJVM_ENABLE_JIT=ON` to try the compiler in an
+Emscripten build. The default is off. After 16 entries the VM attempts to
+compile eligible application methods in unnamed modules. Constructors,
+class initialisers and synchronised methods stay in the interpreter.
 
+Compiled code uses the interpreter's frame. It saves live references before
+calling an allocating helper and reloads them after collection. When a guard
+fails, the interpreter resumes at the saved instruction. Java exceptions
+use the usual handler lookup. See the [build steps](docs/issues.md#reproduce)
+and [frame tests](test/jit/README.md).
 
 ### Useful
 

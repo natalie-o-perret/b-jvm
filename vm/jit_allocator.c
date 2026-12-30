@@ -35,14 +35,14 @@ int jit_writing_callback(void *context) {
 
 PTHREAD_JIT_WRITE_ALLOW_CALLBACKS_NP(jit_writing_callback);
 
-void initialize_jit_arena() {
+int initialize_jit_arena(void) {
   if (jit_arena)
-    return;
+    return 0;
 
   jit_arena = mmap(NULL, JIT_SIZE, PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
   if (jit_arena == MAP_FAILED) {
-    perror("mmap");
-    exit(1);
+    jit_arena = NULL;
+    return -1;
   }
 
   struct jit_context ctx;
@@ -57,6 +57,7 @@ void initialize_jit_arena() {
   typedef int (*add_fn)(int, int);
   add_fn add = (add_fn)jit_arena;
   printf("add(1, 2) = %d\n", add(1, 2));
+  return 0;
 }
 
 #endif

@@ -13,6 +13,30 @@ The build directory must contain `bjvm_main.js` and `bjvm_main.wasm`. The defaul
 
 The suite compiles a small Java class and calls it from a Chromium worker over loopback. It checks overload selection, explicit signatures, Unicode strings, handle lifetime, synchronous and queued results, and scheduling across sleeping and runnable threads.
 
+The startup checks use a missing JAR, a tiny heap and an empty replacement
+boot JAR. They restore the image and create another VM in the same worker.
+A failing Java initialiser must report `ExceptionInInitializerError` on first
+use and `NoClassDefFoundError` on retry. An unrelated call must still work.
+
+## Java modules
+
+Run `node run.mjs --modules` from this directory. The harness compiles
+[ModuleProbe](../../test/modules/ModuleProbe.java) and executes it on the host
+JDK and in the browser. The probe creates independent layers with identical
+module names and different class loaders. It checks read edges, qualified
+exports, automatic and unnamed modules, package conflicts, class and array
+literals, superclass access and cached errors after a graph update and GC.
+Images that include `java.sql` also check named platform lookup and loader
+identity. The test uses in-memory descriptors and local class files.
+
+The legacy JDK 23 fixture contains only `java.base` in `lib/modules`. Its
+runtime JAR includes extra JDK classes without their module descriptors.
+These classes remain unnamed and can link to public classes in `java.base`
+even when their original qualified exports are missing. This compatibility
+rule only applies to entries in the runtime JAR for a base-only image.
+The probe checks that logging initialises and that application code still
+gets `IllegalAccessError` when linking to the same internal JDK class.
+
 ## Disposing a VM
 
 Call `vm.dispose()` in a `finally` block when the VM is no longer needed.

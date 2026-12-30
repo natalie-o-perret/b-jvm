@@ -81,6 +81,8 @@ typedef struct method_jit_ctx_s {
   int curr_pc; // program counter
   int curr_sd; // stack depth
   bool requires_interpreter;
+  bool frame_abi;
+  int fuel_local;
 
   expression *building; // emit(...) puts expressions here
   code_analysis *analysis;
@@ -132,14 +134,6 @@ static expression get_local(int local_i) {
   return wasm_local_get(ctx->module, slot, (wasm_type){.val = type});
 }
 
-// Side exits need an interpreter-frame handoff and GC root map. Until
-// those exist, reject compilation before publishing any code. Returning a
-// placeholder keeps the surrounding expression builder valid until then.
-static expression deopt() {
-  ctx->requires_interpreter = true;
-  return wasm_unreachable(ctx->module);
-}
-
 static expression get_stack_slot_of_type(int stack_i, wasm_value_type tk) {
   return wasm_local_get(ctx->module, _get_stack_slot(stack_i, tk), (wasm_type){.val = tk});
 }
@@ -155,14 +149,6 @@ static expression get_stack_assert(int stack_i, wasm_value_type expected) {
   return get_stack_slot_of_type(stack_i, type);
 }
 
-static expression npe_and_exit() { return deopt(); }
-
-static expression if_exception_exit() { return deopt(); }
-
-static expression get_descriptor(expression object) {
-  return wasm_load(ctx->module, WASM_OP_KIND_I32_LOAD, object, 2, offsetof(obj_header, descriptor));
-}
-
 static expression set_stack(int stack_i, expression value, wasm_value_type type) {
   return wasm_local_set(ctx->module, _get_stack_slot(stack_i, type), value);
 }
@@ -175,12 +161,114 @@ static void emit(expression expr) { arrput(ctx->building, expr); }
 
 static expression thread_param() { return wasm_local_get(ctx->module, 0, wasm_int32()); }
 
-static expression spill_oops(int max_stack_i) { return deopt(); }
+// Production entries always run on an interpreter frame, never a separate
+// root stack. The first parameter is the thread, followed by addresses of
+// the local slots, operand slots and the u16 decoded PC. The standalone
+// typed emitter has no frame, so it must still reject any possible exit.
+enum { LOCALS_PARAM = 1, STACK_PARAM = 2, PC_PARAM = 3, BACKEDGE_BUDGET = 4096 };
 
-static expression reload_oops(int max_stack_i) { return deopt(); }
+static expression frame_param(int index) { return wasm_local_get(ctx->module, index, wasm_int32()); }
 
-static expression load_jit_entry(expression method) {
-  return wasm_load(ctx->module, WASM_OP_KIND_I32_LOAD, method, 0, offsetof(cp_method, jit_entry));
+static expression frame_load(int param, int slot, wasm_value_type type) {
+  wasm_load_op_kind op;
+  switch (type) {
+  case WASM_TYPE_KIND_INT32: op = WASM_OP_KIND_I32_LOAD; break;
+  case WASM_TYPE_KIND_INT64: op = WASM_OP_KIND_I64_LOAD; break;
+  case WASM_TYPE_KIND_FLOAT32: op = WASM_OP_KIND_F32_LOAD; break;
+  case WASM_TYPE_KIND_FLOAT64: op = WASM_OP_KIND_F64_LOAD; break;
+  default: UNREACHABLE();
+  }
+  return wasm_load(ctx->module, op, frame_param(param), 0, slot * sizeof(stack_value));
+}
+
+static expression frame_store(int param, int slot, type_kind kind, expression value) {
+  // A Java integer is sign extended in the interpreter's 64-bit carrier.
+  // References and raw float bits instead use zero extension.
+  wasm_module *m = ctx->module;
+  switch (to_wasm_type(kind)) {
+  case WASM_TYPE_KIND_FLOAT32:
+    value = wasm_unop(m, WASM_OP_KIND_I32_REINTERPRET_F32, value);
+    [[fallthrough]];
+  case WASM_TYPE_KIND_INT32:
+    value = wasm_unop(m, kind == TYPE_KIND_REFERENCE || kind == TYPE_KIND_FLOAT
+                             ? WASM_OP_KIND_I64_EXTEND_U_I32 : WASM_OP_KIND_I64_EXTEND_S_I32, value);
+    break;
+  case WASM_TYPE_KIND_FLOAT64:
+    value = wasm_unop(m, WASM_OP_KIND_I64_REINTERPRET_F64, value);
+    break;
+  case WASM_TYPE_KIND_INT64: break;
+  default: UNREACHABLE();
+  }
+  return wasm_store(m, WASM_OP_KIND_I64_STORE, frame_param(param), value, 0, slot * sizeof(stack_value));
+}
+
+static expression reject_frameless(void) {
+  ctx->requires_interpreter = true;
+  return wasm_unreachable(ctx->module);
+}
+
+// Use the same analyser summary as push_thread_roots in gc.c. The PC becomes
+// visible before any allocating upcall. Preserve primitive values as well:
+// if the upcall raises, a local catch handler may read those locals.
+static expression spill_frame(void) {
+  if (!ctx->frame_abi)
+    return reject_frameless();
+  wasm_module *m = ctx->module;
+  stack_summary *state = ctx->analysis->stack_states[ctx->curr_pc];
+  expression *stores = nullptr;
+  for (int i = 0; i < state->stack + state->locals; ++i) {
+    type_kind kind = state->entries[i];
+    if (kind == TYPE_KIND_VOID)
+      continue;
+    bool operand = i < state->stack;
+    int slot = operand ? i : i - state->stack;
+    expression value = operand ? get_stack(slot) : get_local(slot);
+    arrput(stores, frame_store(operand ? STACK_PARAM : LOCALS_PARAM, slot, kind, value));
+  }
+  arrput(stores, wasm_store(m, WASM_OP_KIND_I32_STORE16, frame_param(PC_PARAM), wasm_i32_const(m, ctx->curr_pc), 0, 0));
+  expression block = wasm_block(m, stores, arrlen(stores), wasm_void(), false);
+  arrfree(stores);
+  return block;
+}
+
+static expression load_frame(bool references_only) {
+  stack_summary *state = ctx->analysis->stack_states[ctx->curr_pc];
+  expression *loads = nullptr;
+  for (int i = 0; i < state->stack + state->locals; ++i) {
+    type_kind kind = state->entries[i];
+    if (kind == TYPE_KIND_VOID || (references_only && kind != TYPE_KIND_REFERENCE))
+      continue;
+    bool operand = i < state->stack;
+    int slot = operand ? i : i - state->stack;
+    wasm_value_type type = to_wasm_type(kind);
+    expression value = frame_load(operand ? STACK_PARAM : LOCALS_PARAM, slot, type);
+    arrput(loads, operand ? set_stack(slot, value, type) : set_local(slot, value, type));
+  }
+  expression block = wasm_block(ctx->module, loads, arrlen(loads), wasm_void(), false);
+  arrfree(loads);
+  return block;
+}
+
+static expression exit_status(int status) {
+  return wasm_return(ctx->module, wasm_i32_const(ctx->module, status));
+}
+
+// Retry only the current instruction. Earlier writes must not be repeated.
+// This also gives Java exceptions the interpreter's precise diagnostics.
+static expression deopt(void) {
+  if (!ctx->frame_abi)
+    return reject_frameless();
+  expression steps[] = {spill_frame(), exit_status(JIT_RESUME)};
+  return wasm_block(ctx->module, steps, 2, wasm_void(), false);
+}
+
+// Allocations and checkcast have already raised a Java exception on failure.
+// Search handlers at the published PC without re-executing the upcall.
+static void finish_upcall(expression failed) {
+  if (!ctx->frame_abi)
+    return;
+  emit(wasm_if_else(ctx->module, failed, exit_status(JIT_EXCEPTION), nullptr, wasm_void()));
+  emit(load_frame(true));
 }
 
 // Import the given function with the given signature. The function must be exported, with EMSCRIPTEN_KEEPALIVE.
@@ -208,262 +296,36 @@ static wasm_value_type *method_params(cp_method *method) {
   return params_list;
 }
 
-static u32 get_method_func_type(cp_method *method) {
-  wasm_value_type *params = method_params(method);
-  wasm_type inputs = tuple_from_array(ctx->module, params);
-  arrfree(params);
-  return register_function_type(ctx->module, inputs, jvm_type_to_wasm(method->descriptor->return_type.repr_kind));
-}
-
 static expression branch_target(int pc) {
-  // Iterate over blocks to find the block with the correct start pc.
-  int block_i = 0;
   for (int i = 0; i < ctx->blockc; ++i) {
-    if (ctx->analysis->blocks[i].start_index == pc) {
-      block_i = ctx->order.block_to_topo[i];
-      goto found;
-    }
+    if (ctx->analysis->blocks[i].start_index != pc)
+      continue;
+    int pos = ctx->order.block_to_topo[i];
+    expression label = pos <= ctx->topo_i ? ctx->loop_headers[pos] : ctx->block_ends[pos];
+    if (label)
+      return label;
+    break;
   }
-  UNREACHABLE();
-found:
-  if (block_i <= ctx->topo_i) {
-    // Look for a loop header so we can jump backwards
-    expression loop = ctx->loop_headers[block_i];
-    CHECK(loop);
-    return loop;
-  }
-  expression blk = ctx->block_ends[block_i];
-  CHECK(blk);
-  return blk;
-}
-
-static expression do_exit() {
-  // Return the 0 of whatever the current function's return type is
-  switch (ctx->fb.returns.val) {
-  case WASM_TYPE_KIND_INT32:
-    return wasm_return(ctx->module, wasm_i32_const(ctx->module, 0));
-  case WASM_TYPE_KIND_FLOAT32:
-    return wasm_return(ctx->module, wasm_f32_const(ctx->module, 0.0f));
-  case WASM_TYPE_KIND_FLOAT64:
-    return wasm_return(ctx->module, wasm_f64_const(ctx->module, 0.0));
-  case WASM_TYPE_KIND_INT64:
-    return wasm_return(ctx->module, wasm_i64_const(ctx->module, 0));
-  default:
-    return wasm_return(ctx->module, nullptr);
-  }
-}
-
-// Call where there is only one possible target.
-static void lower_monomorphic_call(const bytecode_insn *insn) {
-  bool is_monomorphic_vtable =
-      insn->kind == insn_invokevtable_monomorphic || insn->kind == insn_invokeitable_monomorphic;
-  bool is_invokespecial = insn->kind == insn_invokespecial_resolved;
-  bool is_invokestatic = insn->kind == insn_invokestatic_resolved;
-
-  DCHECK(is_monomorphic_vtable || is_invokespecial || is_invokestatic);
-
-  // For this instruction, we have to de-opt if the observed class descriptor is different from the IC descriptor.
-  // The interpreter caches the method in ic. Only a guarded virtual
-  // call has a receiver class in ic2, which can be null on static calls.
-  classdesc *ic = insn->ic2;
-  cp_method *method = insn->ic;
-  int argc = method_argc(method);
-
-  expression if_null_then_npe = nullptr;
-  expression if_cd_different_then_deopt = nullptr;
-  if (!is_invokestatic) {
-    expression receiver = get_stack(ctx->curr_sd - argc);
-    expression is_null = wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ, receiver);
-    if_null_then_npe = wasm_if_else(ctx->module, is_null, npe_and_exit(), nullptr, wasm_void());
-
-    if (is_monomorphic_vtable) {
-      expression cd_different = wasm_binop(ctx->module, WASM_OP_KIND_REF_NE, get_descriptor(receiver),
-                                           wasm_i32_const(ctx->module, (intptr_t)ic));
-      if_cd_different_then_deopt = wasm_if_else(ctx->module, cd_different, deopt(), nullptr, wasm_void());
-    }
-  }
-
-  // TODO make this a direct call using a funcref if the target JIT is stable
-  expression method_const = wasm_i32_const(ctx->module, (intptr_t)method);
-
-  expression args[259];
-  int arg_i = 0;
-  args[arg_i++] = thread_param();
-  args[arg_i++] = method_const;
-  for (int j = 0; j < argc; ++j) {
-    args[arg_i++] = get_stack(ctx->curr_sd - argc + j);
-  }
-  DCHECK(argc < 256);
-
-  u32 functype = get_method_func_type(method);
-
-  expression do_call = wasm_call_indirect(ctx->module, 0, load_jit_entry(method_const), args, argc + 2, functype);
-
-  type_kind result = method->descriptor->return_type.repr_kind;
-  if (result != TYPE_KIND_VOID) {
-    do_call = set_stack(ctx->curr_sd - argc, do_call, to_wasm_type(result));
-  }
-
-  if (if_null_then_npe) {
-    emit(if_null_then_npe);
-  }
-  if (if_cd_different_then_deopt) {
-    emit(if_cd_different_then_deopt);
-  }
-  emit(spill_oops(ctx->curr_sd - argc));
-  emit(do_call);
-  emit(if_exception_exit()); // TODO check nothrow
-  emit(reload_oops(ctx->curr_sd - argc));
-}
-
-static void lower_vtable_call(const bytecode_insn *insn) {
-  DCHECK(insn->kind == insn_invokevtable_polymorphic);
-
-  int argc = insn->args;
-  expression receiver = get_stack(ctx->curr_sd - argc);
-  type_kind returns = insn->cp->methodref.descriptor->return_type.repr_kind;
-  size_t vtable_i = (size_t)insn->ic2;
-
-  // Look in classdesc->vtable.methods[vtable_i] for the method
-  expression exit_on_npe = wasm_if_else(ctx->module, wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ, receiver),
-                                        npe_and_exit(), nullptr, wasm_void());
-
-  expression method = get_descriptor(receiver);
-  method =
-      wasm_load(ctx->module, WASM_OP_KIND_I32_LOAD, method, 0, offsetof(classdesc, vtable) + offsetof(vtable, methods));
-  method = wasm_load(ctx->module, WASM_OP_KIND_I32_LOAD, method, 2, (s32)(vtable_i * sizeof(void *)));
-
-  expression args[259];
-  int arg_i = 0;
-  args[arg_i++] = thread_param();
-  args[arg_i++] = method;
-  for (int j = 0; j < argc; ++j) {
-    args[arg_i++] = get_stack(ctx->curr_sd - argc + j);
-  }
-
-  emit(exit_on_npe);
-  emit(spill_oops(ctx->curr_sd - insn->args));
-  cp_method *resolved = insn->cp->methodref.resolved;
-  expression do_call =
-      wasm_call_indirect(ctx->module, 0, load_jit_entry(method), args, argc + 2, get_method_func_type(resolved));
-  if (returns != TYPE_KIND_VOID) {
-    do_call = set_stack(ctx->curr_sd - argc, do_call, to_wasm_type(returns));
-  }
-  emit(do_call);
-  emit(if_exception_exit());
-  emit(reload_oops(ctx->curr_sd - argc));
-}
-
-EMSCRIPTEN_KEEPALIVE
-cp_method *wasm_runtime_itable_lookup(vm_thread *thread, object target, classdesc *iface, size_t itable_i,
-                                             cp_method *reference) {
-  DCHECK(target && iface);
-  cp_method *method = itable_lookup(target->descriptor, iface, itable_i);
-  if (unlikely(!method)) {
-    raise_abstract_method_error(thread, reference);
-  }
-  return method;
-}
-
-static void lower_itable_call(const bytecode_insn *insn) {
-  DCHECK(insn->kind == insn_invokeitable_polymorphic);
-  // The logic here is painful so for now do an upcall to itable_lookup
-  expression receiver = get_stack(ctx->curr_sd - insn->args);
-  type_kind returns = insn->cp->methodref.descriptor->return_type.repr_kind;
-  size_t itable_i = (size_t)insn->ic2;
-  int argc = insn->args;
-
-  expression exit_on_npe = wasm_if_else(ctx->module, wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ, receiver),
-                                        npe_and_exit(), nullptr, wasm_void());
-  expression itable_lookup_args[5] = {thread_param(), receiver, wasm_i32_const(ctx->module, (intptr_t)insn->ic),
-                                      wasm_i32_const(ctx->module, (intptr_t)itable_i),
-                                      wasm_i32_const(ctx->module, (intptr_t)insn->cp->methodref.resolved)};
-  expression found_method = get_stack_slot_of_type(ctx->curr_sd, WASM_TYPE_KIND_INT32);
-
-  emit(exit_on_npe);
-  // Known unused slot
-  emit(set_stack(ctx->curr_sd, upcall(wasm_runtime_itable_lookup, "iiiiii", itable_lookup_args), WASM_TYPE_KIND_INT32));
-  emit(if_exception_exit()); // abstract method error
-  emit(spill_oops(ctx->curr_sd));
-
-  expression args[259];
-  int arg_i = 0;
-  args[arg_i++] = thread_param();
-  args[arg_i++] = found_method;
-  for (int j = 0; j < argc; ++j) {
-    args[arg_i++] = get_stack(ctx->curr_sd - argc + j);
-  }
-
-  expression do_call = wasm_call_indirect(ctx->module, 0, load_jit_entry(found_method), args, argc + 2,
-                                          get_method_func_type(insn->cp->methodref.resolved));
-  if (returns != TYPE_KIND_VOID) {
-    do_call = set_stack(ctx->curr_sd - argc, do_call, to_wasm_type(returns));
-  }
-  emit(do_call);
-  emit(if_exception_exit());
-  emit(reload_oops(ctx->curr_sd - insn->args));
-}
-
-static void lower_invokecallsite(const bytecode_insn *insn) {
-  DCHECK(insn->kind == insn_invokecallsite);
-
-  struct native_CallSite *cs = insn->ic;
-  struct native_MethodHandle *mh = (void *)cs->target;
-  struct native_LambdaForm *form = (void *)mh->form;
-  struct native_MemberName *name = (void *)form->vmentry;
-
-  method_handle_kind kind = (name->flags >> 24) & 0xf;
-  if (kind == MH_KIND_INVOKE_STATIC) {
-    bool returns = form->result != -1;
-    // Invoke name->vmtarget with arguments mh, args
-    cp_method *invoke = name->vmtarget;
-    expression method_const = wasm_i32_const(ctx->module, (intptr_t)invoke);
-
-    // GC can move both the CallSite and MethodHandle around -- so always load it from the insn->ic which is a GC root
-    expression get_mh =
-        wasm_load(ctx->module, WASM_OP_KIND_I32_LOAD, wasm_i32_const(ctx->module, (intptr_t)&insn->ic), 0, 0);
-    get_mh = wasm_load(ctx->module, WASM_OP_KIND_I32_LOAD, get_mh, 0, offsetof(struct native_CallSite, target));
-
-    expression args[259];
-    int args_i = 0;
-    args[args_i++] = thread_param();
-    args[args_i++] = method_const;
-    args[args_i++] = get_mh;
-    // The cached arity includes the MethodHandle inserted above.
-    int first = ctx->curr_sd - insn->args + 1;
-    for (int i = first; i < ctx->curr_sd; ++i)
-      args[args_i++] = get_stack(i);
-
-    emit(spill_oops(first));
-    expression do_call = wasm_call_indirect(ctx->module, 0, load_jit_entry(method_const), args, args_i,
-                                            get_method_func_type(invoke));
-    if (returns) {
-      wasm_value_type tk = to_wasm_type(invoke->descriptor->return_type.repr_kind);
-      do_call = set_stack(first, do_call, tk);
-    }
-    emit(do_call);
-    emit(if_exception_exit());
-    emit(reload_oops(first));
-  } else {
-    emit(deopt());
-  }
+  // An unstructured edge must never publish an invalid branch.
+  ctx->requires_interpreter = true;
+  return nullptr;
 }
 
 EMSCRIPTEN_KEEPALIVE
 object wasm_runtime_allocate_object(vm_thread *thread, classdesc *cd) {
-  return AllocateObject(thread, cd, cd->instance_bytes);
+  return new_object(thread, cd);
 }
 
 static void lower_new_resolved(const bytecode_insn *insn) {
   DCHECK(insn->kind == insn_new_resolved);
 
-  emit(spill_oops(ctx->curr_sd));
+  emit(spill_frame());
   expression args[2] = {thread_param(), wasm_i32_const(ctx->module, (intptr_t)insn->classdesc)};
   expression do_alloc = upcall(wasm_runtime_allocate_object, "iii", args);
   do_alloc = set_stack(ctx->curr_sd, do_alloc, WASM_TYPE_KIND_INT32);
   emit(do_alloc);
-  emit(if_exception_exit());
-  emit(reload_oops(ctx->curr_sd));
+  finish_upcall(wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ,
+                          get_stack_slot_of_type(ctx->curr_sd, WASM_TYPE_KIND_INT32)));
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -502,9 +364,6 @@ static void lower_drem(const bytecode_insn *insn) {
   emit(set_stack(ctx->curr_sd - 2, call, WASM_TYPE_KIND_FLOAT64));
 }
 
-EMSCRIPTEN_KEEPALIVE
-void wasm_runtime_throw_div0(vm_thread *thread) { raise_div0_arithmetic_exception(thread); }
-
 static void lower_integral_div_rem(const bytecode_insn *insn) {
   bool is_div = insn->kind == insn_ldiv || insn->kind == insn_idiv;
   DCHECK(is_div || insn->kind == insn_lrem || insn->kind == insn_irem);
@@ -516,12 +375,9 @@ static void lower_integral_div_rem(const bytecode_insn *insn) {
   expression right = get_stack_assert(ctx->curr_sd - 1, type);
   expression left = get_stack_assert(ctx->curr_sd - 2, type);
 
-  expression div0_args[1] = {thread_param()};
-  expression div0_steps[3] = {spill_oops(0), upcall(wasm_runtime_throw_div0, "vi", div0_args), do_exit()};
-  expression div0 = wasm_block(ctx->module, div0_steps, 3, wasm_void(), false);
   wasm_binary_op_kind eq = is_long ? WASM_OP_KIND_I64_EQ : WASM_OP_KIND_I32_EQ;
   expression zero = is_long ? wasm_i64_const(ctx->module, 0) : wasm_i32_const(ctx->module, 0);
-  emit(wasm_if_else(ctx->module, wasm_binop(ctx->module, eq, right, zero), div0, nullptr, wasm_void()));
+  emit(wasm_if_else(ctx->module, wasm_binop(ctx->module, eq, right, zero), deopt(), nullptr, wasm_void()));
   if (!is_div) {
     wasm_binary_op_kind rem = is_long ? WASM_OP_KIND_I64_REM_S : WASM_OP_KIND_I32_REM_S;
     emit(set_stack(ctx->curr_sd - 2, wasm_binop(ctx->module, rem, left, right), type));
@@ -651,17 +507,12 @@ static void lower_i2c(const bytecode_insn *insn) {
 static void lower_arraylength(const bytecode_insn *insn) {
   DCHECK(insn->kind == insn_arraylength);
   expression array = get_stack_assert(ctx->curr_sd - 1, WASM_TYPE_KIND_INT32);
-  expression if_npe = wasm_if_else(ctx->module, wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ, array), npe_and_exit(),
+  expression if_npe = wasm_if_else(ctx->module, wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ, array), deopt(),
                                    nullptr, wasm_void());
   expression length = wasm_load(ctx->module, WASM_OP_KIND_I32_LOAD, array, 0, kArrayLengthOffset);
   length = set_stack(ctx->curr_sd - 1, length, WASM_TYPE_KIND_INT32);
   emit(if_npe);
   emit(length);
-}
-
-EMSCRIPTEN_KEEPALIVE
-void wasm_runtime_array_oob(vm_thread *thread, int index, int length) {
-  raise_array_index_oob_exception(thread, index, length);
 }
 
 static void lower_array_load_store(const bytecode_insn *insn) {
@@ -694,13 +545,11 @@ static void lower_array_load_store(const bytecode_insn *insn) {
     data_type = TYPE_KIND_DOUBLE;
     break;
   case insn_aaload:
-  case insn_aastore:
     load_op = WASM_OP_KIND_I32_LOAD;
     store_op = WASM_OP_KIND_I32_STORE;
     data_type = TYPE_KIND_REFERENCE;
     break;
   case insn_baload:
-  case insn_bastore:
     load_op = WASM_OP_KIND_I32_LOAD8_S;
     store_op = WASM_OP_KIND_I32_STORE8;
     data_type = TYPE_KIND_BYTE;
@@ -727,18 +576,14 @@ static void lower_array_load_store(const bytecode_insn *insn) {
 
   expression array = get_stack_assert(ctx->curr_sd - 2 - !is_load, WASM_TYPE_KIND_INT32);
   expression index = get_stack_assert(ctx->curr_sd - 1 - !is_load, WASM_TYPE_KIND_INT32);
-  expression null_check = wasm_if_else(ctx->module, wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ, array), npe_and_exit(),
+  expression null_check = wasm_if_else(ctx->module, wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ, array), deopt(),
                                        nullptr, wasm_void());
 
   expression length = wasm_load(ctx->module, WASM_OP_KIND_I32_LOAD, array, 0, kArrayLengthOffset);
 
-  expression oob_args[3] = {thread_param(), index, length};
-  expression oob_steps[3] = {spill_oops(0), upcall(wasm_runtime_array_oob, "viii", oob_args), do_exit()};
-
-  expression oob_block = wasm_block(ctx->module, oob_steps, 3, wasm_void(), false);
   expression index_check =
       wasm_if_else(ctx->module, wasm_binop(ctx->module, WASM_OP_KIND_I32_GE_U, index, length), // unsigned compare
-                   oob_block, nullptr, wasm_void());
+                   deopt(), nullptr, wasm_void());
 
   expression size_bytes = wasm_i32_const(ctx->module, sizeof_type_kind(data_type));
   expression addr = wasm_binop(ctx->module, WASM_OP_KIND_I32_ADD, array,
@@ -752,7 +597,6 @@ static void lower_array_load_store(const bytecode_insn *insn) {
     emit(load);
   } else {
     expression value = get_stack_assert(ctx->curr_sd - 1, to_wasm_type(data_type));
-    // TODO ArrayStoreException
     emit(wasm_store(ctx->module, store_op, addr, value, 0, kArrayDataOffset));
   }
 }
@@ -803,9 +647,8 @@ static void lower_checkcast_resolved(const bytecode_insn *insn) {
   expression receiver = get_stack(ctx->curr_sd - 1);
   expression args[3] = {thread_param(), receiver, wasm_i32_const(ctx->module, (intptr_t)insn->classdesc)};
   expression check = upcall(wasm_runtime_checkcast, "iiii", args);
-  check = wasm_if_else(ctx->module, check, do_exit(), nullptr, wasm_void());
-  emit(spill_oops(0));
-  emit(check);
+  emit(spill_frame());
+  finish_upcall(check);
 }
 
 static int lower_ldc(const bytecode_insn *insn) {
@@ -820,7 +663,7 @@ static int lower_ldc(const bytecode_insn *insn) {
     load_string = set_stack(ctx->curr_sd, load_string, WASM_TYPE_KIND_INT32);
     emit(load_string);
   } else if (ent->kind == CP_KIND_CLASS) {
-    if (!ent->class_info.vm_object)
+    if (!ent->class_info.classdesc || !ent->class_info.vm_object)
       return -1;
 
     expression load_class = wasm_i32_const(ctx->module, (intptr_t)&ent->class_info.vm_object);
@@ -858,9 +701,18 @@ static void lower_constant(const bytecode_insn *insn) {
 }
 
 static void lower_return(const bytecode_insn *insn) {
+  if (ctx->frame_abi) {
+    if (insn->kind != insn_return) {
+      int top = ctx->curr_sd - 1;
+      type_kind kind = ctx->analysis->stack_states[ctx->curr_pc]->entries[top];
+      emit(frame_store(STACK_PARAM, 0, kind, get_stack(top)));
+    }
+    emit(exit_status(JIT_RETURN));
+    return;
+  }
   switch (insn->kind) {
   case insn_return:
-    emit(do_exit());
+    emit(wasm_return(ctx->module, nullptr));
     break;
   default:
     emit(wasm_return(ctx->module, get_stack(ctx->curr_sd - 1)));
@@ -907,6 +759,14 @@ static void lower_stack_manipulation(const bytecode_insn *insn) {
 }
 
 static void lower_branch(const bytecode_insn *insn) {
+  // Bound time in compiled loops. Once we yield the frame the interpreter
+  // owns its remaining lifetime, including scheduler and fuel checks.
+  if (ctx->frame_abi && (int)insn->index <= ctx->curr_pc) {
+    wasm_module *m = ctx->module;
+    expression fuel = wasm_local_get(m, ctx->fuel_local, wasm_int32());
+    emit(wasm_if_else(m, wasm_unop(m, WASM_OP_KIND_I32_EQZ, fuel), deopt(), nullptr, wasm_void()));
+    emit(wasm_local_set(m, ctx->fuel_local, wasm_binop(m, WASM_OP_KIND_I32_SUB, fuel, wasm_i32_const(m, 1))));
+  }
   if (insn->kind == insn_goto) {
     emit(wasm_br(ctx->module, nullptr, branch_target(insn->index)));
     return;
@@ -1058,7 +918,7 @@ void lower_get_put_resolved(const bytecode_insn *insn) {
   if (is_putfield || is_getfield) {
     expression receiver = get_stack_assert(ctx->curr_sd - 1 - is_putfield, WASM_TYPE_KIND_INT32);
     expression if_null_npe = wasm_if_else(ctx->module, wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ, receiver),
-                                          npe_and_exit(), nullptr, wasm_void());
+                                          deopt(), nullptr, wasm_void());
     emit(if_null_npe);
     addr = receiver;
     offset = (int)(intptr_t)insn->ic2;
@@ -1139,16 +999,14 @@ obj_header *wasm_runtime_newarray(vm_thread *thread, type_kind array_type, s32 c
 }
 
 void lower_newarray(const bytecode_insn *insn) {
-  emit(spill_oops(0));
+  emit(spill_frame());
   expression count = get_stack_assert(ctx->curr_sd - 1, WASM_TYPE_KIND_INT32);
   expression args[3] = {thread_param(), wasm_i32_const(ctx->module, insn->array_type), count};
   expression newarray = upcall(wasm_runtime_newarray, "iiii", args);
   emit(set_stack(ctx->curr_sd - 1, newarray, WASM_TYPE_KIND_INT32));
 
   newarray = get_stack_slot_of_type(ctx->curr_sd - 1, WASM_TYPE_KIND_INT32);
-  // Return immediately if null
-  emit(wasm_if_else(ctx->module, wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ, newarray), do_exit(), nullptr,
-                    wasm_void()));
+  finish_upcall(wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ, newarray));
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -1162,16 +1020,14 @@ obj_header *wasm_runtime_anewarray(vm_thread *thread, classdesc *type, s32 count
 }
 
 void lower_anewarray_resolved(const bytecode_insn *insn) {
-  emit(spill_oops(0));
+  emit(spill_frame());
   expression count = get_stack_assert(ctx->curr_sd - 1, WASM_TYPE_KIND_INT32);
   expression args[3] = {thread_param(), wasm_i32_const(ctx->module, (intptr_t)insn->classdesc), count};
   expression newarray = upcall(wasm_runtime_anewarray, "iiii", args);
   emit(set_stack(ctx->curr_sd - 1, newarray, WASM_TYPE_KIND_INT32));
 
   newarray = get_stack_slot_of_type(ctx->curr_sd - 1, WASM_TYPE_KIND_INT32);
-  // Return immediately if null
-  emit(wasm_if_else(ctx->module, wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ, newarray), do_exit(), nullptr,
-                    wasm_void()));
+  finish_upcall(wasm_unop(ctx->module, WASM_OP_KIND_REF_EQZ, newarray));
 }
 
 void lower_sqrt(const bytecode_insn *insn) {
@@ -1189,10 +1045,11 @@ static int lower_instruction(const bytecode_insn *insn) {
     return -1;
   case insn_nop:
     return 0;
+  case insn_aastore: // subtype check
+  case insn_bastore: // byte[] and boolean[] differ
+    break;
   case insn_aaload:
-  case insn_aastore:
   case insn_baload:
-  case insn_bastore:
   case insn_caload:
   case insn_castore:
   case insn_daload:
@@ -1217,7 +1074,7 @@ static int lower_instruction(const bytecode_insn *insn) {
   case insn_lreturn:
   case insn_return:
     lower_return(insn);
-    return 0;
+    return 1;
   case insn_arraylength:
     lower_arraylength(insn);
     return 0;
@@ -1367,7 +1224,7 @@ static int lower_instruction(const bytecode_insn *insn) {
   case insn_ifnonnull:
   case insn_ifnull:
     lower_branch(insn);
-    return 0;
+    return 1;
   case insn_jsr:
     break;
   case insn_iconst:
@@ -1410,18 +1267,13 @@ static int lower_instruction(const bytecode_insn *insn) {
   case insn_invokeitable_monomorphic:
   case insn_invokespecial_resolved:
   case insn_invokestatic_resolved:
-    lower_monomorphic_call(insn);
-    return 0;
   case insn_invokevtable_polymorphic:
-    lower_vtable_call(insn);
-    return 0;
   case insn_invokeitable_polymorphic:
-    lower_itable_call(insn);
-    return 0;
   case insn_invokecallsite:
-    lower_invokecallsite(insn);
-    return 0;
   case insn_invokesigpoly:
+    // The target may suspend, change after a cache miss, or be interpreted.
+    // Materialise the invoke with its original operands and let the normal
+    // Java frame dispatcher push the next frame and perform all checks.
     break;
   case insn_getfield_B:
   case insn_getfield_C:
@@ -1463,9 +1315,8 @@ static int lower_instruction(const bytecode_insn *insn) {
     return 0;
   }
 
-  // De-opt if we can't lower this instruction
   emit(deopt());
-  return -1;
+  return 1; // terminal side exit, no more code needed in this block
 }
 
 static void free_topo_ctx(method_jit_ctx *context) {
@@ -1535,21 +1386,36 @@ static int cmp_ints_reverse(const void *a, const void *b) { return *(int *)b - *
 
 void free_dumb_jit_result(dumb_jit_result *result) {
   free_wasm_instantiation_result(result->instantiation);
-  free(result->pc_to_oops.count);
   free(result);
 }
 
 expression compile_bb(basic_block *bb) {
-  // Go instruction by instruction, if an instruction returns -1 then we're done
   ctx->building = nullptr;
-  CHECK(bb->insn_count > 0);
-  for (int i = 0; i < bb->insn_count; ++i) {
+  if (bb->insn_count <= 0)
+    return nullptr;
+  int i;
+  for (i = 0; i < bb->insn_count; ++i) {
     ctx->curr_pc = bb->start_index + i;
     ctx->curr_sd = ctx->analysis->insn_index_to_sd[ctx->curr_pc];
-    if (lower_instruction(bb->start + i) < 0 || ctx->requires_interpreter) {
+    int result = lower_instruction(bb->start + i);
+    if (result < 0 || ctx->requires_interpreter) {
       arrfree(ctx->building);
       return nullptr;
     }
+    if (result > 0)
+      break;
+  }
+  // A reordered block may no longer be adjacent to its lexical successor.
+  // Emit its fallthrough explicitly in that case.
+  if (i == bb->insn_count && arrlen(bb->next) == 1 &&
+      ctx->order.block_to_topo[bb->next[0]] != ctx->topo_i + 1 &&
+      bb->start[i - 1].kind != insn_goto) {
+    expression target = branch_target(bb->start_index + i);
+    if (!target) {
+      arrfree(ctx->building);
+      return nullptr;
+    }
+    emit(wasm_br(ctx->module, nullptr, target));
   }
   expression result = arrlen(ctx->building) == 1
                           ? ctx->building[0]
@@ -1559,7 +1425,7 @@ expression compile_bb(basic_block *bb) {
 }
 
 // Keep code generation independent of Emscripten's JS module loader.
-static wasm_function *build_method(wasm_module *module, cp_method *method) {
+static wasm_function *build_method_impl(wasm_module *module, cp_method *method, bool frame_abi) {
   attribute_code *code = method->code;
   code_analysis *analy = method->code_analysis;
   if (method_argc(method) > code->max_locals)
@@ -1568,6 +1434,7 @@ static wasm_function *build_method(wasm_module *module, cp_method *method) {
   if (!ctx)
     return nullptr;
   ctx->module = module;
+  ctx->frame_abi = frame_abi;
   wasm_function *fn = nullptr;
   inchoate_expression *expr_stack = nullptr;
   expression *children = nullptr;
@@ -1580,12 +1447,23 @@ static wasm_function *build_method(wasm_module *module, cp_method *method) {
   memset(ctx->stack_to_local, -1, stack_slots * sizeof(int));
   memset(ctx->local_to_local, -1, local_slots * sizeof(int));
 
-  wasm_value_type returns = to_wasm_type(method->descriptor->return_type.repr_kind);
-
-  wasm_value_type *params_list = method_params(method);
-  init_function_builder(ctx->module, &ctx->fb, params_list, (wasm_type){.val = returns});
-  for (int i = 2; i < arrlen(params_list); ++i)
-    ctx->local_to_local[slot_index(i - 2, params_list[i])] = i;
+  wasm_value_type returns = frame_abi ? WASM_TYPE_KIND_INT32 : to_wasm_type(method->descriptor->return_type.repr_kind);
+  wasm_value_type *params_list = nullptr;
+  expression prologue = nullptr;
+  if (frame_abi) {
+    for (int i = 0; i < 4; ++i)
+      arrput(params_list, WASM_TYPE_KIND_INT32);
+    init_function_builder(module, &ctx->fb, params_list, wasm_int32());
+    ctx->fuel_local = fb_new_local(&ctx->fb, WASM_TYPE_KIND_INT32);
+    expression init[] = {load_frame(false),
+                         wasm_local_set(module, ctx->fuel_local, wasm_i32_const(module, BACKEDGE_BUDGET))};
+    prologue = wasm_block(module, init, 2, wasm_void(), false);
+  } else {
+    params_list = method_params(method);
+    init_function_builder(module, &ctx->fb, params_list, (wasm_type){.val = returns});
+    for (int i = 2; i < arrlen(params_list); ++i)
+      ctx->local_to_local[slot_index(i - 2, params_list[i])] = i;
+  }
   arrfree(params_list);
 
   // The root block encloses the entire method.
@@ -1648,6 +1526,10 @@ static wasm_function *build_method(wasm_module *module, cp_method *method) {
   }
 
   expression body = expr_stack[0].ref;
+  if (frame_abi) {
+    expression steps[] = {prologue, body};
+    body = wasm_block(module, steps, 2, wasm_void(), false);
+  }
   // JVM return instructions return explicitly. The outer void block
   // therefore has no reachable fallthrough in a value-returning method.
   if (returns != WASM_TYPE_KIND_VOID) {
@@ -1667,6 +1549,15 @@ cleanup:
   return fn;
 }
 
+// The standalone typed emitter tests intentionally have no interpreter.
+[[maybe_unused]] static wasm_function *build_method(wasm_module *module, cp_method *method) {
+  return build_method_impl(module, method, false);
+}
+
+static wasm_function *build_frame_method(wasm_module *module, cp_method *method) {
+  return build_method_impl(module, method, true);
+}
+
 dumb_jit_result *dumb_jit_compile(cp_method *method, dumb_jit_options options) {
 #ifndef EMSCRIPTEN
   return nullptr;
@@ -1675,7 +1566,10 @@ dumb_jit_result *dumb_jit_compile(cp_method *method, dumb_jit_options options) {
   attribute_code *code = method->code;
   code_analysis *analy = method->code_analysis;
 
-  if (!code || !analy)
+  // The CFG passes and serializer are recursive. Keep their depth and
+  // worst-case spill volume bounded and leave large methods interpreted.
+  if (!code || !analy || code->insn_count <= 0 || code->insn_count > 1024 ||
+      (code->max_locals + code->max_stack) * code->insn_count > 32768)
     return nullptr;
 
   if (scan_basic_blocks(code, analy))
@@ -1687,7 +1581,7 @@ dumb_jit_result *dumb_jit_compile(cp_method *method, dumb_jit_options options) {
   }
 
   wasm_module *module = wasm_module_create();
-  if (!build_method(module, method)) {
+  if (!build_frame_method(module, method)) {
     wasm_module_free(module);
     return nullptr;
   }
@@ -1704,11 +1598,5 @@ dumb_jit_result *dumb_jit_compile(cp_method *method, dumb_jit_options options) {
   }
   result->entry = instantiated->run;
   result->instantiation = instantiated;
-  result->pc_to_oops.count = calloc(code->insn_count, sizeof(u16));
-  if (!result->pc_to_oops.count) {
-    free_dumb_jit_result(result);
-    return nullptr;
-  }
-  result->pc_to_oops.max_pc = code->insn_count;
   return result;
 }

@@ -186,10 +186,11 @@ static void check_method(wasm_module *m) {
 // Feed a single instruction its incoming stack summary. This is a lowering
 // test, not a class-file verifier fixture. In particular a resolved site
 // already has an inline cache, which javac cannot encode in a class file.
-// Each candidate owns a fresh module just as dumb_jit_compile does.
+// Check each candidate twice. A frameless entry has to reject the whole
+// method. A VM entry can leave a single opcode to its caller at runtime.
 static int fallback_count;
 
-static void reject_instruction(bytecode_insn insn, const char *incoming) {
+static void reject_instruction(wasm_module *m, bytecode_insn insn, const char *incoming) {
   u16 depth = strlen(incoming);
   stack_summary *state = calloc(1, sizeof(*state) + depth * sizeof(type_kind));
   state->stack = depth;
@@ -212,11 +213,24 @@ static void reject_instruction(bytecode_insn insn, const char *incoming) {
   assert(!build_method(module, &method));
   assert(!ctx && !method.jit_entry && !arrlen(module->functions));
   wasm_module_free(module);
+  wasm_function *fn = build_frame_method(m, &method);
+  if (insn.kind == MAX_INSN_KIND) {
+    assert(!fn); // not a real opcode
+  } else {
+    assert(fn && fn->exported && !ctx);
+    // Node supplies a null array/receiver, a zero divisor or a failing
+    // upcall. If a guard is missing the function falls through to a trap.
+    bool pending = insn.kind == insn_new_resolved || insn.kind == insn_checkcast_resolved ||
+                   insn.kind == insn_anewarray_resolved || insn.kind == insn_newarray;
+    char *name = arena_alloc(&m->arena, 1, 64);
+    snprintf(name, 64, "%s_%d_%s", pending ? "exception" : "resume", fallback_count, insn_code_to_string(insn.kind));
+    fn->name = name;
+  }
   free(state);
   ++fallback_count;
 }
 
-static void check_fallbacks(void) {
+static void check_fallbacks(wasm_module *m) {
   const struct {
     insn_code_kind kind;
     const char *stack;
@@ -237,44 +251,46 @@ static void check_fallbacks(void) {
       {insn_getfield_L, "r"}, {insn_putfield_L, "rr"},
   };
   // An unrecognised opcode takes the direct negative-status exit.
-  reject_instruction((bytecode_insn){.kind = MAX_INSN_KIND}, "");
+  reject_instruction(m, (bytecode_insn){.kind = MAX_INSN_KIND}, "");
   for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
-    reject_instruction((bytecode_insn){.kind = cases[i].kind}, cases[i].stack);
+    reject_instruction(m, (bytecode_insn){.kind = cases[i].kind}, cases[i].stack);
 
   cp_entry constant = {.kind = CP_KIND_STRING};
   bytecode_insn ldc = {.kind = insn_ldc, .cp = &constant};
-  reject_instruction(ldc, "");
+  reject_instruction(m, ldc, "");
   constant.kind = CP_KIND_CLASS;
-  reject_instruction(ldc, "");
+  // An unsuccessful lookup caches a linkage error in the mirror slot.
+  // A non-null vm_object alone cannot be loaded as a Class.
+  constant.class_info.vm_object = &constant;
+  reject_instruction(m, ldc, "");
   constant.kind = CP_KIND_DYNAMIC_CONSTANT;
-  reject_instruction(ldc, "");
+  reject_instruction(m, ldc, "");
 
   classdesc owner = {};
-  reject_instruction((bytecode_insn){.kind = insn_new_resolved, .classdesc = &owner}, "");
-  reject_instruction((bytecode_insn){.kind = insn_checkcast_resolved, .classdesc = &owner}, "r");
-  reject_instruction((bytecode_insn){.kind = insn_newarray, .array_type = TYPE_KIND_INT}, "i");
-  reject_instruction((bytecode_insn){.kind = insn_anewarray_resolved, .classdesc = &owner}, "i");
+  reject_instruction(m, (bytecode_insn){.kind = insn_new_resolved, .classdesc = &owner}, "");
+  reject_instruction(m, (bytecode_insn){.kind = insn_checkcast_resolved, .classdesc = &owner}, "r");
+  reject_instruction(m, (bytecode_insn){.kind = insn_newarray, .array_type = TYPE_KIND_INT}, "i");
+  reject_instruction(m, (bytecode_insn){.kind = insn_anewarray_resolved, .classdesc = &owner}, "i");
 
-  // Both virtual dispatch caches require class guards. Both table lookup
-  // paths and static/special calls require spilling roots around the call.
+  // All invocation shapes return control with the original arguments.
   method_descriptor desc = {.return_type = {.repr_kind = TYPE_KIND_INT}};
   cp_method target = {.descriptor = &desc, .my_class = &owner};
   cp_entry ref = {.methodref = {.descriptor = &desc, .resolved = &target}};
   bytecode_insn call = {.kind = insn_invokevtable_monomorphic, .args = 1, .cp = &ref,
                         .ic = &target, .ic2 = &owner};
-  reject_instruction(call, "r");
+  reject_instruction(m, call, "r");
   call.kind = insn_invokeitable_monomorphic;
-  reject_instruction(call, "r");
+  reject_instruction(m, call, "r");
   call.ic2 = nullptr;
   call.kind = insn_invokespecial_resolved;
-  reject_instruction(call, "r");
+  reject_instruction(m, call, "r");
   call.kind = insn_invokevtable_polymorphic;
-  reject_instruction(call, "r");
+  reject_instruction(m, call, "r");
   call.kind = insn_invokeitable_polymorphic;
   call.ic = &owner;
-  reject_instruction(call, "r");
+  reject_instruction(m, call, "r");
   target.access_flags = ACCESS_STATIC;
-  reject_instruction((bytecode_insn){.kind = insn_invokestatic_resolved, .ic = &target}, "");
+  reject_instruction(m, (bytecode_insn){.kind = insn_invokestatic_resolved, .ic = &target}, "");
 
   // A resolved invokedynamic site prepends the MethodHandle to its arguments.
   field_descriptor handle = {.repr_kind = TYPE_KIND_REFERENCE};
@@ -285,16 +301,15 @@ static void check_fallbacks(void) {
   struct native_MethodHandle mh = {.form = &form.base};
   struct native_CallSite site = {.target = &mh.base};
   bytecode_insn dynamic = {.kind = insn_invokecallsite, .args = 1, .ic = &site};
-  reject_instruction(dynamic, "");
+  reject_instruction(m, dynamic, "");
   member.flags = MH_KIND_INVOKE_VIRTUAL << 24;
-  reject_instruction(dynamic, "");
+  reject_instruction(m, dynamic, "");
   fprintf(stderr, "%d single-instruction compilation fallback checks passed\n", fallback_count);
 }
 
 #ifdef TEST_CLASSFILES
 // Decode a real javac output with Bovine's parser, verifier and CFG pass.
-// Only the accepted method contributes to the module sent to Node.
-static void check_classfile(wasm_module *output, const char *path) {
+static void check_classfile(wasm_module *output, const char *path, bool frames) {
   FILE *fp = fopen(path, "rb");
   assert(fp && fseek(fp, 0, SEEK_END) == 0);
   long len = ftell(fp);
@@ -306,17 +321,39 @@ static void check_classfile(wasm_module *output, const char *path) {
   classdesc cls;
   heap_string error;
   assert(!parse_classfile(bytes, len, &cls, &error));
-  int accepted = 0, rejected = 0;
+  int accepted = 0, rejected = 0, exported = 0;
   for (int i = 0; i < cls.methods_count; ++i) {
     cp_method *method = &cls.methods[i];
     bool accept = utf8_equals(method->name, "accept");
-    if (!accept && (method->name.len < 6 || memcmp(method->name.chars, "reject", 6)))
+    if (frames ? (method->name.len < 5 || memcmp(method->name.chars, "frame", 5))
+               : (!accept && (method->name.len < 6 || memcmp(method->name.chars, "reject", 6))))
       continue;
     assert(!analyze_method_code(method, &error));
     code_analysis *analy = method->code_analysis;
     assert(!scan_basic_blocks(method->code, analy));
     compute_dominator_tree(analy);
     assert(!attempt_reduce_cfg(analy));
+    if (frames) {
+      // Simulate the inline caches the interpreter installs on first use.
+      // The imported allocation/checkcast helpers take an opaque class token.
+      for (int pc = 0; pc < method->code->insn_count; ++pc) {
+        bytecode_insn *insn = method->code->code + pc;
+        switch (insn->kind) {
+        case insn_new: insn->kind = insn_new_resolved; break;
+        case insn_checkcast: insn->kind = insn_checkcast_resolved; break;
+        case insn_anewarray: insn->kind = insn_anewarray_resolved; break;
+        default: continue;
+        }
+        insn->classdesc = (classdesc *)0x800;
+      }
+      wasm_function *fn = build_frame_method(output, method);
+      if (!fn)
+        fprintf(stderr, "Frame method rejected: %.*s\n", fmt_slice(method->name));
+      assert(fn && fn->exported && !ctx);
+      fn->name = arena_make_str(&output->arena, method->name.chars, method->name.len).chars;
+      exported++;
+      continue;
+    }
     wasm_module *module = accept ? output : wasm_module_create();
     wasm_function *fn = build_method(module, method);
     assert(!ctx);
@@ -330,7 +367,7 @@ static void check_classfile(wasm_module *output, const char *path) {
       rejected++;
     }
   }
-  assert(accepted == 1 && rejected == 11);
+  assert(frames ? exported == 16 : accepted == 1 && rejected == 11);
   free_classfile(cls);
   free(bytes);
 }
@@ -338,9 +375,10 @@ static void check_classfile(wasm_module *output, const char *path) {
 
 int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
   check_order();
-  check_fallbacks();
   wasm_module *m = wasm_module_create();
+  check_fallbacks(m);
   wasm_type i = wasm_int32(), v = wasm_void();
+  export_expr(m, "arrayLengthOffset", v, i, wasm_i32_const(m, kArrayLengthOffset));
   expression choose = wasm_if_else(m, wasm_local_get(m, 0, i), wasm_i32_const(m, 129), wasm_i32_const(m, -65), i);
   export_expr(m, "choose", i, i, choose);
   expression pair[] = {wasm_f64_const(m, 3.25), wasm_i64_const(m, INT64_MIN)};
@@ -363,8 +401,12 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char **argv) {
   check_lowering(m);
   check_method(m);
 #ifdef TEST_CLASSFILES
-  assert(argc == 2);
-  check_classfile(m, argv[1]);
+  assert(argc == 3);
+  check_classfile(m, argv[1], false);
+  check_classfile(m, argv[2], true);
+  export_expr(m, "arrayDataOffset", v, i, wasm_i32_const(m, kArrayDataOffset));
+  export_expr(m, "intKind", v, i, wasm_i32_const(m, TYPE_KIND_INT));
+  export_expr(m, "backedgeBudget", v, i, wasm_i32_const(m, BACKEDGE_BUDGET));
 #endif
 
   bytevector bytes = wasm_module_serialize(m);

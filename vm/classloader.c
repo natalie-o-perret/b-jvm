@@ -1,6 +1,7 @@
 #include "classloader.h"
 #include "bjvm.h"
 #include "cached_classdescs.h"
+#include "modules.h"
 
 // NOLINTNEXTLINE(misc-no-recursion)
 int classloader_init(vm *vm, classloader *cl, obj_header *java_mirror) {
@@ -13,7 +14,7 @@ int classloader_init(vm *vm, classloader *cl, obj_header *java_mirror) {
   cl->java_mirror = java_mirror;
   cl->is_bootstrap = java_mirror == nullptr;
   cl->parent = cl->is_bootstrap ? nullptr : unmirror_classloader(vm, mirror->parent);
-  cl->modules = make_hash_table(free, 0.75, 4);
+  cl->modules = make_hash_table(free_module, 0.75, 4);
   cl->module_packages = make_hash_table(nullptr, 0.75, cl->is_bootstrap ? 256 : 4);
   cl->loaded = make_hash_table(free_classdesc, 0.75, 1);
   cl->initiating = make_hash_table(nullptr /* all classes are loaded by exactly one class loader */, 0.75, 1);

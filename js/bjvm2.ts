@@ -707,6 +707,8 @@ export class BovineVM<Classes> {
             this.stdout = os.options.stdout ?? forwardBytes(x => console.log(x));
         } catch (error) {
             this.dispose();
+            if (failure && error instanceof Error && error.message !== failure)
+                throw new Error(failure, {cause: error});
             throw error;
         } finally {
             module._free(classpath);

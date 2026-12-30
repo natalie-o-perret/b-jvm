@@ -1239,7 +1239,7 @@ int scan_basic_blocks(const attribute_code *code, code_analysis *analy) {
       bs[j] = bs[i];
       ts[i] = j++;
     } else {
-      free(bs[i].next);
+      arrfree(bs[i].next);
     }
   }
   // Renumber edges and add "prev" edges
@@ -1264,124 +1264,76 @@ int scan_basic_blocks(const attribute_code *code, code_analysis *analy) {
 #undef FIND_TARGET_BLOCK
 }
 
-static void get_dfs_tree(basic_block *block, int *block_to_pre, int *preorder, int *parent, int *preorder_clock,
-                         int *postorder_clock) {
-  preorder[*preorder_clock] = block->my_index;
-  block_to_pre[block->my_index] = block->dfs_pre = (*preorder_clock)++;
-  for (int j = 0; j < arrlen(block->next); ++j) {
-    if (block_to_pre[block->next[j]] == -1) {
-      parent[block->next[j]] = block->my_index;
-      get_dfs_tree(block - block->my_index + block->next[j], block_to_pre, preorder, parent, preorder_clock,
-                   postorder_clock);
-    }
+static void get_dfs_tree(basic_block *bs, int i, int *postorder, u32 *pre, u32 *post) {
+  basic_block *b = bs + i;
+  b->dfs_pre = (*pre)++;
+  for (int j = 0; j < arrlen(b->next); ++j) {
+    if (bs[b->next[j]].dfs_pre == UINT32_MAX)
+      get_dfs_tree(bs, b->next[j], postorder, pre, post);
   }
-  block->dfs_post = (*postorder_clock)++;
+  b->dfs_post = *post;
+  postorder[(*post)++] = i;
 }
 
-static void idom_dfs(basic_block *block, int *visited, u32 *clock) {
-  block->idom_pre = (*clock)++;
-  visited[block->my_index] = 1;
-  dominated_list_t *dlist = &block->idominates;
-  for (int i = 0; i < arrlen(dlist->list); ++i) {
-    int next = dlist->list[i];
-    if (!visited[next])
-      idom_dfs(block + next - block->my_index, visited, clock);
-  }
-  block->idom_post = (*clock)++;
+static void idom_dfs(basic_block *bs, int i, u32 *clock) {
+  basic_block *b = bs + i;
+  b->idom_pre = (*clock)++;
+  for (int j = 0; j < arrlen(b->idominates.list); ++j)
+    idom_dfs(bs, b->idominates.list[j], clock);
+  b->idom_post = (*clock)++;
 }
 
-// The classic Lengauer-Tarjan algorithm for dominator tree computation
+// Cooper, Harvey & Kennedy, "A Simple, Fast Dominance Algorithm". Forward
+// branches in Wasm must be nested inside a common dominator of ALL incoming
+// edges. A semidominator alone need not enclose every arm of a nested join.
 void compute_dominator_tree(code_analysis *analy) {
-  // dump_cfg_to_graphviz(stderr, analy);
   DCHECK(analy->blocks, "Basic blocks must have been already scanned");
   if (analy->dominator_tree_computed)
     return;
-  analy->dominator_tree_computed = true;
-  int block_count = analy->block_count;
-  // block # -> pre-order #
-  int *block_to_pre = malloc(block_count * sizeof(int));
-  // pre-order # -> block #
-  int *pre_to_block = malloc(block_count * sizeof(int));
-  // block # -> block #
-  int *parent = malloc(block_count * sizeof(int));
-  memset(block_to_pre, -1, block_count * sizeof(int));
-  int pre = 0, post = 0;
-  get_dfs_tree(analy->blocks, block_to_pre, pre_to_block, parent, &pre, &post);
-  // Initialize a forest, subset of the DFS tree, F[i] = i initially
-  int *F = malloc(block_count * sizeof(int));
-  for (int i = 0; i < block_count; ++i)
-    F[i] = i;
-  // semidom[j] is the semi-dominator of j
-  int *semidom = calloc(block_count, sizeof(int));
-  // Go through all non-entry blocks in reverse pre-order
-  for (int preorder_i = block_count - 1; preorder_i >= 1; --preorder_i) {
-    int i = pre_to_block[preorder_i];
-    basic_block *b = analy->blocks + i;
-    int sd = INT_MAX; // preorder, not block #
-    // Go through predecessor blocks in any order
-    for (int prev_i = 0; prev_i < arrlen(b->prev); ++prev_i) {
-      int prev = b->prev[prev_i];
-      if (prev == i) // self-loop, doesn't affect dominator properties
-        continue;
-      if (block_to_pre[prev] < preorder_i) {
-        if (block_to_pre[prev] < sd) // prev is a better candidate for semidom
-          sd = block_to_pre[prev];
-      } else {
-        // Get the root in F using union find with path compression
-        int root = prev;
-        while (F[root] != root)
-          root = F[root] = F[F[root]];
-        // Walk the preorder from prev to root, and update sd
-        do {
-          if (block_to_pre[semidom[prev]] < sd)
-            sd = block_to_pre[semidom[prev]];
-          prev = parent[prev];
-        } while (prev != root);
-      }
-    }
-    semidom[i] = pre_to_block[sd];
-    dominated_list_t *sdlist = &analy->blocks[pre_to_block[sd]].idominates;
-    arrput(sdlist->list, i);
-    F[i] = parent[i];
-  }
-  // Compute relative dominators
-  int *reldom = calloc(block_count, sizeof(int));
-  for (int i = 1; i < block_count; ++i) {
-    dominated_list_t *sdlist = &analy->blocks[i].idominates;
-    for (int list_i = 0; list_i < arrlen(sdlist->list); ++list_i) {
-      int w = sdlist->list[list_i], walk = w, min = INT_MAX;
-      DCHECK(semidom[w] == i, "Algorithm invariant");
-      // Walk from w to i and record the minimizer of the semidominator value
-      while (walk != i) {
-        if (block_to_pre[walk] < min) {
-          min = block_to_pre[walk];
-          reldom[w] = walk;
+
+  int count = analy->block_count;
+  basic_block *bs = analy->blocks;
+  int *postorder = malloc(count * sizeof(int));
+  for (int i = 0; i < count; ++i)
+    bs[i].dfs_pre = bs[i].idom = UINT32_MAX;
+  u32 pre = 0, post = 0;
+  get_dfs_tree(bs, 0, postorder, &pre, &post);
+  DCHECK(post == (u32)count, "scan_basic_blocks must remove unreachable blocks");
+
+  bs[0].idom = 0;
+  bool changed;
+  do {
+    changed = false;
+    for (int i = count - 2; i >= 0; --i) {
+      basic_block *b = bs + postorder[i];
+      u32 dom = UINT32_MAX;
+      for (int j = 0; j < arrlen(b->prev); ++j) {
+        u32 prev = b->prev[j];
+        if (bs[prev].idom == UINT32_MAX)
+          continue;
+        if (dom == UINT32_MAX)
+          dom = prev;
+        // Walk up the two chains to their nearest common dominator.
+        while (dom != prev) {
+          if (bs[dom].dfs_post < bs[prev].dfs_post)
+            dom = bs[dom].idom;
+          else
+            prev = bs[prev].idom;
         }
-        walk = parent[walk];
+      }
+      if (dom != b->idom) {
+        b->idom = dom;
+        changed = true;
       }
     }
-  }
-  // Now, we can compute the immediate dominators
-  for (int i = 0; i < block_count; ++i)
-    arrsetlen(analy->blocks[i].idominates.list, 0);
-  for (int preorder_i = 1; preorder_i < block_count; ++preorder_i) {
-    int i = pre_to_block[preorder_i];
-    int idom = analy->blocks[i].idom = i == reldom[i] ? semidom[i] : (s32)analy->blocks[reldom[i]].idom;
-    dominated_list_t *sdlist = &analy->blocks[idom].idominates;
-    arrput(sdlist->list, i);
-  }
-  free(block_to_pre);
-  free(pre_to_block);
-  free(parent);
-  free(semidom);
-  free(reldom);
-  // Now compute a DFS tree on the immediate dominator tree (still need a
-  // "visited" array because there are duplicate edges)
+  } while (changed);
+  free(postorder);
+
+  for (int i = 1; i < count; ++i)
+    arrput(bs[bs[i].idom].idominates.list, i);
   u32 clock = 1;
-  // Re-use F as the visited array
-  memset(F, 0, block_count * sizeof(int));
-  idom_dfs(analy->blocks, F, &clock);
-  free(F);
+  idom_dfs(bs, 0, &clock);
+  analy->dominator_tree_computed = true;
 }
 
 bool query_dominance(const basic_block *dominator, const basic_block *dominated) {

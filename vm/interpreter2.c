@@ -69,7 +69,6 @@
 #include "classfile.h"
 #include "dumb_jit.h"
 #include "util.h"
-#include "wasm_trampolines.h"
 
 #include <analysis.h>
 #include <debugger.h>
@@ -1832,68 +1831,66 @@ __attribute__((noinline)) static s64 invokestatic_impl_void(ARGS_VOID) {
 }
 FORWARD_TO_NULLARY(invokestatic)
 
-// By this point push_frame has installed a new thread stack top. The
-// caller stays parked at the invoke. interpret_2 notices the new top,
+#if BJVM_ENABLE_JIT && defined(EMSCRIPTEN)
+// Counters are local to the Wasm instance. The bridge tests check these so
+// that a failed dynamic compilation cannot pass as a successful JIT run.
+static u32 jit_entries, jit_resumes, jit_exceptions;
+EMSCRIPTEN_KEEPALIVE u32 bjvm_jit_entries(void) { return jit_entries; }
+EMSCRIPTEN_KEEPALIVE u32 bjvm_jit_resumes(void) { return jit_resumes; }
+EMSCRIPTEN_KEEPALIVE u32 bjvm_jit_exceptions(void) { return jit_exceptions; }
+
+static jit_status try_compiled_frame(vm_thread *thread, stack_frame *frame) {
+  cp_method *method = frame->method;
+  // Never enter part-way through a method or while single stepping.
+  if (frame->is_async_suspended || frame->program_counter || thread->is_single_stepping ||
+      method->call_count < 0 || thread->current_exception)
+    return JIT_RESUME;
+
+  if (!method->jit_entry) {
+    if (++method->call_count < 16)
+      return JIT_RESUME;
+    // Keep platform code and methods with entry/exit semantics interpreted.
+    // A rejected method (including when CSP denies compilation) stays cold.
+    if (!method->is_ctor && !method->is_clinit && !(method->access_flags & ACCESS_SYNCHRONIZED) &&
+        !is_builtin_class(method->my_class->name) && method->my_class->module && !method->my_class->module->named)
+      method->jit_entry = dumb_jit_compile(method, (dumb_jit_options){});
+    if (!method->jit_entry) {
+      method->call_count = -1;
+      return JIT_RESUME;
+    }
+  }
+
+  dumb_jit_result *compiled = method->jit_entry;
+  ++jit_entries;
+  jit_status status = compiled->entry(thread, frame_locals(frame), frame->stack, &frame->program_counter);
+  if (status == JIT_RESUME)
+    ++jit_resumes;
+  if (status == JIT_EXCEPTION)
+    ++jit_exceptions;
+  DCHECK((status == JIT_EXCEPTION) == (thread->current_exception != nullptr));
+  return status;
+}
+#endif
+
+// push_frame installs a new thread stack top while the caller remains
+// parked at the invoke. interpret_2 notices the new top,
 // runs the callee and advances the caller only on normal completion.
 // An exceptional return searches the caller's handlers at the invoke PC.
-#define AttemptInvoke(thread, invoked_frame, argc, returns) return 0;
-
-#define JIT_THRESHOLD 500
-
-// Automatic method compilation is disabled. Browser execution still uses
-// the Wasm implementation of this interpreter. Experimental codegen tests
-// exercise the separate backend in test/jit without entering this path.
-void attempt_jit(cp_method *method) {
-  method->call_count = INT_MIN;
-  return;
-
-  CHECK(!method->jit_entry);
-  dumb_jit_options options = {};
-  dumb_jit_result *result = dumb_jit_compile(method, options);
-  printf("Attempted JIT for %.*s.%.*s\n", fmt_slice(method->my_class->name), fmt_slice(method->name));
-  if (result && method->trampoline) {
-    printf("Result: %p\n", result->entry);
-    method->jit_entry = result->entry;
-  } else {
-    method->call_count = INT_MIN;
-  }
-}
-
-// Expects sp and insn->args to be in scope
-#define ConsiderJitEntry(thread, method, argz)                                                                         \
-  retry:                                                                                                               \
-  if (method->jit_entry) {                                                                                             \
-    ((jit_trampoline)(method)->trampoline)((method)->jit_entry, thread, method, argz);                                 \
-    if (thread->current_exception) {                                                                                   \
-      return RETVAL_EXCEPTION_THROWN;                                                                                  \
-    }                                                                                                                  \
-    sp -= insn->args;                                                                                                  \
-    sp += returns;                                                                                                     \
-    return 0;                                                                                                          \
-  } else if (method->call_count > JIT_THRESHOLD) {                                                                     \
-    attempt_jit(method);                                                                                               \
-    goto retry;                                                                                                        \
-  } else {                                                                                                             \
-    method->call_count += 15;                                                                                          \
-  }
-
 static s64 invokestatic_resolved_impl_void(ARGS_VOID) {
   DEBUG_CHECK();
   cp_method *method = insn->ic;
-  bool returns = insn->returns;
   stack_frame *invoked_frame;
   SPILL_VOID
   if (method->is_signature_polymorphic) {
     invoked_frame = push_native_frame(thread, method, insn->cp->methodref.descriptor, sp - insn->args, insn->args);
   } else {
-    ConsiderJitEntry(thread, method, sp - insn->args);
     invoked_frame = push_frame(thread, method, sp - insn->args, insn->args);
   }
   if (unlikely(!invoked_frame)) {
     return RETVAL_EXCEPTION_THROWN;
   }
 
-  AttemptInvoke(thread, invoked_frame, insn->args, returns);
+  return 0;
 }
 FORWARD_TO_NULLARY(invokestatic_resolved)
 
@@ -2026,7 +2023,6 @@ FORWARD_TO_NULLARY(invokespecial)
 static s64 invokespecial_resolved_impl_void(ARGS_VOID) {
   DEBUG_CHECK();
   obj_header *receiver = (sp - insn->args)->obj;
-  bool returns = insn->returns;
   SPILL_VOID
   NPE_ON_NULL(receiver);
 
@@ -2040,13 +2036,12 @@ static s64 invokespecial_resolved_impl_void(ARGS_VOID) {
       return RETVAL_EXCEPTION_THROWN;
   }
 #endif
-  ConsiderJitEntry(thread, receiver_method, sp - insn->args);
 
   stack_frame *invoked_frame = push_frame(thread, receiver_method, sp - insn->args, insn->args);
   if (!invoked_frame)
     return RETVAL_EXCEPTION_THROWN;
 
-  AttemptInvoke(thread, invoked_frame, insn->args, returns);
+  return 0;
 }
 FORWARD_TO_NULLARY(invokespecial_resolved)
 
@@ -2124,7 +2119,6 @@ __attribute__((noinline)) void make_invokeitable_polymorphic_(bytecode_insn *ins
 static s64 invokeitable_vtable_monomorphic_impl_void(ARGS_VOID) {
   DEBUG_CHECK();
   obj_header *receiver = (sp - insn->args)->obj;
-  bool returns = insn->returns;
   SPILL_VOID
   NPE_ON_NULL(receiver);
   if (unlikely(receiver->descriptor != insn->ic2)) {
@@ -2135,22 +2129,21 @@ static s64 invokeitable_vtable_monomorphic_impl_void(ARGS_VOID) {
     JMP_VOID
   }
 
-  ConsiderJitEntry(thread, ((cp_method *)insn->ic), sp - insn->args);
   stack_frame *invoked_frame = push_frame(thread, insn->ic, sp - insn->args, insn->args);
   if (!invoked_frame)
     return RETVAL_EXCEPTION_THROWN;
 
-  AttemptInvoke(thread, invoked_frame, insn->args, returns);
+  return 0;
 }
 FORWARD_TO_NULLARY(invokeitable_vtable_monomorphic)
 
 __attribute__((noinline)) static s64 invokesigpoly_impl_void(ARGS_VOID) {
   DEBUG_CHECK();
   obj_header *receiver = (sp - insn->args)->obj;
-  bool returns = insn->returns;
   SPILL_VOID
   NPE_ON_NULL(receiver);
 
+  bool returns = insn->returns;
   invokevirtual_signature_polymorphic_t ctx = {
       .args = {.thread = thread,
                .method = insn->ic,
@@ -2178,7 +2171,6 @@ FORWARD_TO_NULLARY(invokesigpoly)
 static s64 invokeitable_polymorphic_impl_void(ARGS_VOID) {
   DEBUG_CHECK();
   obj_header *receiver = (sp - insn->args)->obj;
-  bool returns = insn->returns;
   SPILL_VOID
   NPE_ON_NULL(receiver);
   cp_method *receiver_method = itable_lookup(receiver->descriptor, insn->ic, (size_t)insn->ic2);
@@ -2188,32 +2180,29 @@ static s64 invokeitable_polymorphic_impl_void(ARGS_VOID) {
   }
   DCHECK(receiver_method);
 
-  ConsiderJitEntry(thread, receiver_method, sp - insn->args);
 
   stack_frame *invoked_frame = push_frame(thread, receiver_method, sp - insn->args, insn->args);
   if (!invoked_frame)
     return RETVAL_EXCEPTION_THROWN;
 
-  AttemptInvoke(thread, invoked_frame, insn->args, returns);
+  return 0;
 }
 FORWARD_TO_NULLARY(invokeitable_polymorphic)
 
 static s64 invokevtable_polymorphic_impl_void(ARGS_VOID) {
   DEBUG_CHECK();
   obj_header *receiver = (sp - insn->args)->obj;
-  bool returns = insn->returns;
   SPILL_VOID
   NPE_ON_NULL(receiver);
   cp_method *receiver_method = vtable_lookup(receiver->descriptor, (size_t)insn->ic2);
   DCHECK(receiver_method);
 
-  ConsiderJitEntry(thread, receiver_method, sp - insn->args);
 
   stack_frame *invoked_frame = push_frame(thread, receiver_method, sp - insn->args, insn->args);
   if (!invoked_frame)
     return RETVAL_EXCEPTION_THROWN;
 
-  AttemptInvoke(thread, invoked_frame, insn->args, returns);
+  return 0;
 }
 FORWARD_TO_NULLARY(invokevtable_polymorphic)
 
@@ -2267,7 +2256,6 @@ static s64 invokecallsite_impl_void(ARGS_VOID) {
   if (kind == MH_KIND_INVOKE_STATIC) {
     // Invoke name->vmtarget with arguments mh, args
     cp_method *invoke = name->vmtarget;
-    [[maybe_unused]] bool returns = form->result != -1;
 
     // State of the stack:
     // ... args
@@ -2285,7 +2273,7 @@ static s64 invokecallsite_impl_void(ARGS_VOID) {
       return RETVAL_EXCEPTION_THROWN;
     }
 
-    AttemptInvoke(thread, invoked_frame, insn->args, returns);
+    return 0;
   }
   UNREACHABLE(); // not yet handled
 }
@@ -2416,7 +2404,8 @@ static s64 ldc_impl_void(ARGS_VOID) {
   }
   case CP_KIND_CLASS: {
     // Initialize the class, then get its Java mirror
-    if (!ent->class_info.vm_object) {
+    // On a failed resolution vm_object holds the cached exception, not a Class.
+    if (!ent->class_info.classdesc || !ent->class_info.vm_object) {
       SPILL_VOID
       if (resolve_class(thread, &ent->class_info) || link_class(thread, ent->class_info.classdesc)) {
         DCHECK(thread->current_exception);
@@ -3067,7 +3056,7 @@ static void on_frame_end(vm_thread *thread, stack_frame *frame) {
 
 // The interpreter handles a contiguous chain of Java method calls. An intervening native frame, or something that is
 // not a Java method call resulting from an invoke* (e.g., resolving a method ref, calling <clinit>) breaks the chain.
-// Entries into JITed code also break the chain.
+// Compiled entries share the same frames, return path and exception handler search.
 //
 // The flowchart of the interpreter is as follows:
 //
@@ -3174,6 +3163,22 @@ stack_value interpret_2(future_t *fut, vm_thread *thread, stack_frame *entry_fra
         return (stack_value){0};
       }
     } else {
+#if BJVM_ENABLE_JIT && defined(EMSCRIPTEN)
+      // Only a freshly pushed Java frame can enter compiled code. Resumed
+      // invokes, exception handlers and fuel retries jump past this switch.
+      switch (try_compiled_frame(thread, current_frame)) {
+      case JIT_RETURN:
+        result = current_frame->method->descriptor->return_type.repr_kind == TYPE_KIND_VOID
+                     ? (stack_value){0}
+                     : current_frame->stack[0];
+        goto frame_complete;
+      case JIT_EXCEPTION:
+        result = (stack_value){0};
+        goto find_exception_handler;
+      case JIT_RESUME:
+        break;
+      }
+#endif
     java_interpret_begin:
 
       /** Handle Java frames */
@@ -3247,6 +3252,9 @@ stack_value interpret_2(future_t *fut, vm_thread *thread, stack_frame *entry_fra
       }
     }
 
+#if BJVM_ENABLE_JIT && defined(EMSCRIPTEN)
+  frame_complete:
+#endif
     /** End frame logic */
     on_frame_end(thread, current_frame);
     pop_frame(thread, current_frame);
