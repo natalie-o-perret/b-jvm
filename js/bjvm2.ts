@@ -59,14 +59,13 @@ export class BovineOS {
 type ForceablePromise<T> = Promise<T> & {
     // - The promise resolves normally if __forceSync is not called.
     // - If __forceSync is called after the promise has resolved, it throws a JS error.
-    // - If __forceSync is called before the promise has resolved, the promise will be discarded and never resolve.
+    // - Successful synchronous execution consumes the result and releases its native record.
     // - If __forceSync fails, it will return { success: false, illegalStateException: e } where e is an error containing
     //   a backtrace to the function which forced a yielding to occur. thread->current_exception is NOT set. The promise
     //   will resolve normally.
-    // - If __forceSync succeeds, it will return { success: true }. The current exception must still be checked in case
-    //   an error was thrown.
+    // - If __forceSync succeeds, it returns { success: true, value } or throws the Java exception.
     //
-    // This function is intended for internal use only, by the forceSync and attemptSync APIs.
+    // This function is intended for internal use by sync().
     __forceSync(raiseIllegalState: boolean): { success: true, value: T } | { success: false, illegalStateException: BaseHandle | null};
 };
 
@@ -84,6 +83,7 @@ export function sync<T>(toExecute: ForceablePromise<T>): T {
 class BovineThread<Classes> {
     readonly ptr: number;
     vm: BovineVM<Classes>;
+    private tail?: Promise<boolean>;
 
     constructor(vm: BovineVM<Classes>, ptr: number) {
         this.vm = vm;
@@ -129,32 +129,32 @@ class BovineThread<Classes> {
         return ptr;
     }
 
-    private _runMethod(method: MethodInfo, ...args: any[]): ForceablePromise<any> {
+    _runMethod(method: MethodInfo, ...args: any[]): ForceablePromise<any> {
         const module = this.vm._module;
-        let argsPtr = module._malloc(args.length * 8);
+        const argsPtr = module._malloc(args.length * 8);
+        if (args.length) maybeOutOfMemory(argsPtr);
         let executionRecord = 0;
 
         let freed = false;
-        function freeData() {
-            if (freed) {
-                return;
-            }
+        const freeData = () => {
+            if (freed) return;
             freed = true;
-            if (executionRecord)
+            // Shutdown owns every record still registered with the scheduler.
+            if (executionRecord && !this.vm.disposed)
                 module._ffi_free_execution_record(executionRecord);
-            module._free(argsPtr);
-        }
+        };
 
+        const strings: BaseHandle[] = [];
         try {
-            const stringIndices: number[] = [];
-            for (let i = 0; i < args.length; ++i) {
-                if (typeof args[i] === "string") {
-                    args[i] = this.vm.createHandle(this.createString(args[i]), true);
-                    stringIndices.push(i);
+            const parsed = parseMethodDescriptor(method);
+            const isInstanceMethod = !(method.accessFlags & 0x0008);
+            for (let i = +isInstanceMethod; i < args.length; ++i) {
+                if (typeof args[i] === "string" && parsed.parameterTypes[i - +isInstanceMethod]!.kind === "L") {
+                    const handle = this.vm.createHandle(this.createString(args[i]), true) as BaseHandle;
+                    args[i] = handle;
+                    strings.push(handle);
                 }
             }
-            const parsed = parseMethodDescriptor(method);
-            let isInstanceMethod = !(method.accessFlags & 0x0008);
             let j = 0;
             if (isInstanceMethod) {
                 setJavaType(this, argsPtr, { kind: 'L', className: "" }, args[0]);
@@ -166,21 +166,22 @@ class BovineThread<Classes> {
             }
             const scheduled = this.vm.scheduleMethod(this, method, argsPtr);
             executionRecord = scheduled.record;
+            this.tail = scheduled.waitForResolution;
             const readResult = () => {
                 if (parsed.returnType.kind !== 'V') {
                     const resultPtr = module._ffi_get_execution_record_result_pointer(executionRecord);
                     return readJavaType(this.vm, resultPtr, parsed.returnType);
                 }
             }
-            for (let i = 0; i < stringIndices.length; ++i) {
-                args[stringIndices[i]!]!.drop();
-            }
 
             const promise = (async () => {
-                if (!await scheduled.waitForResolution) {
-                    return;  // cancelled
-                }
                 try {
+                    const completed = await scheduled.waitForResolution;
+                    if (freed) return; // consumed synchronously
+                    // A ready record may have been destroyed between its
+                    // notification and this promise continuation.
+                    this.vm.assertLive();
+                    if (!completed) return;
                     this.throwThreadException();
                     return readResult();
                 } finally {
@@ -189,22 +190,38 @@ class BovineThread<Classes> {
             })() as ForceablePromise<any>;
 
             promise.__forceSync = (_raiseIllegalState: boolean) => {
-                const status = module._ffi_execute_immediately(scheduled.record);
-                if (status == 0 /* DONE */) {
-                    const ret: ReturnType<typeof promise.__forceSync> = { success: true, value: readResult() };
-                    freeData();
-                    return ret;
-                } else {
-                    const ptr = module._ffi_get_current_exception(this.ptr);
-                    const handle = this.vm.createHandle(ptr) as BaseHandle | null;
-                    return { success: false, illegalStateException: handle };
+                this.vm.assertLive();
+                if (freed || module._ffi_rr_record_is_ready(scheduled.record)) {
+                    throw new Error("The Java call has already completed");
                 }
+                const status = module._ffi_execute_immediately(scheduled.record);
+                if (this.vm.disposed) {
+                    freeData();
+                    this.vm.assertLive();
+                }
+                if (status === 0) {
+                    scheduled.cancelResolution();
+                    try {
+                        this.throwThreadException();
+                        return { success: true, value: readResult() };
+                    } finally {
+                        freeData();
+                    }
+                }
+                const ptr = module._ffi_get_current_exception(this.ptr);
+                const handle = this.vm.createHandle(ptr) as BaseHandle | null;
+                module._ffi_clear_current_exception(this.ptr);
+                return { success: false, illegalStateException: handle };
             };
 
             return promise;
         } catch (e: any) {
             freeData();
             throw e;
+        } finally {
+            // rr_scheduler_run copies the arguments before returning.
+            module._free(argsPtr);
+            for (const handle of strings) handle.drop();
         }
     }
 
@@ -280,6 +297,8 @@ class BovineThread<Classes> {
 
     // Join the thread, blocking until it completes all currently scheduled methods.
     async join(): Promise<void> {
+        await this.tail;
+        this.vm.assertLive();
     }
 }
 
@@ -360,8 +379,8 @@ function setJavaType(thread: BovineThread<any>, addr: number, type: JavaType, va
             if (!(value instanceof BaseHandle)) {
                 throw new TypeError("Expected BaseHandle, not " + explainObject(value));
             }
-            let obj = module._deref_js_handle(thread.vm.ptr, value.handleIndex);
-            module.setValue(addr, obj, "i32");
+            if (value.vm !== thread.vm) throw new TypeError("Handle belongs to a different VM");
+            module.setValue(addr, ptr(value), "i32");
             return;
         case "I":
             module.setValue(addr, value, "i32");
@@ -485,19 +504,12 @@ class BaseHandle {
         if (this.handleIndex === -1) {  // already dropped
             return;
         }
-        this.vm.handleRegistry.unregister(this.vm.unregistrationTokens[this.handleIndex]!);
-        this.vm._module._drop_js_handle(this.vm.ptr, this.handleIndex);
+        if (!this.vm.disposed) {
+            this.vm.handleRegistry.unregister(this.vm.unregistrationTokens[this.handleIndex]!);
+            this.vm._module._drop_js_handle(this.vm.ptr, this.handleIndex);
+        }
         this.handleIndex = -1;
     }
-}
-
-function binaryNameToJSName(name: string) {
-    name = name.replaceAll('/', "_");
-    // Remove potentially dangerous characters (only allow a-zA-Z0-9)
-    if (!name.match(/^[a-zA-Z0-9_]$/)) {
-        name = "";
-    }
-    return name;
 }
 
 function stringifyParameter(type: JavaType) {
@@ -509,129 +521,148 @@ function stringifyParameter(type: JavaType) {
     }
 }
 
-class OverloadResolver {
-    grouped: Map<string /* method name */, Map<number /* argc */, MethodInfo[]> >;
-
-    constructor() {
-        this.grouped = new Map();
-    }
-
-    addMethod(method: MethodInfo) {
-        if (!this.grouped.has(method.name)) {
-            this.grouped.set(method.name, new Map());
+// Lower costs are preferred. A safe integer is usually an int, a fractional
+// number a double, a bigint a long and a JS string a java.lang.String.
+function conversionCost(vm: BovineVM<any>, value: unknown, type: JavaType): number {
+    const integer = typeof value === 'number' && Number.isSafeInteger(value);
+    switch (type.kind) {
+        case 'Z': return typeof value === 'boolean' ? 0 : Infinity;
+        case 'C': return typeof value === 'string' && value.length === 1 ? 1 : Infinity;
+        case 'I': return integer && value === (value | 0) ? 0 : Infinity;
+        case 'S': return integer && value >= -32768 && value <= 32767 ? 1 : Infinity;
+        case 'B': return integer && value >= -128 && value <= 127 ? 2 : Infinity;
+        case 'J': return typeof value === 'bigint' ? 0 : integer ? 3 : Infinity;
+        case 'D': return typeof value === 'number' ? (integer ? 4 : 0) : Infinity;
+        case 'F': return typeof value === 'number' ? (integer ? 5 : 1) : Infinity;
+        case 'L': {
+            const name = type.className;
+            if (value === null) return name === 'Ljava/lang/Object' ? 2 : 1;
+            if (typeof value === 'string') {
+                if (name === 'Ljava/lang/String') return 0;
+                if (name === 'Ljava/lang/Object') return 3;
+                return ['Ljava/lang/CharSequence', 'Ljava/io/Serializable', 'Ljava/lang/Comparable',
+                    'Ljava/lang/constant/Constable', 'Ljava/lang/constant/ConstantDesc'].includes(name) ? 2 : Infinity;
+            }
+            if (!(value instanceof BaseHandle) || value.vm !== vm) return Infinity;
+            if (name === 'Ljava/lang/Object') return 2;
+            const target = name.startsWith('L') ? name.slice(1) : name + (name.includes('L') ? ';' : '');
+            if (value.constructor.name === target) return 0;
+            return vm.isInstance(value, target) ? 1 : Infinity;
         }
-        let group = this.grouped.get(method.name)!;
-        if (!group.has(method.parameterNames.length)) {
-            group.set(method.parameterNames.length, []);
-        }
-        group.get(method.parameterNames.length)!.push(method);
+        default: return Infinity;
     }
+}
 
-    flattenCollisions() {
-        // For each method/argc combination with more than one possible method, generate a new method name
-        // with the parameter types appended to it
-        for (let [name, group] of this.grouped.entries()) {
-            for (let [argc, methods] of group.entries()) {
-                if (methods.length < 2) {
-                    continue;
-                }
+function resolveOverload(vm: BovineVM<any>, name: string, methods: MethodInfo[], args: unknown[]): MethodInfo {
+    // Keep existing coercions for non-overloaded calls and explicit suffixes.
+    if (methods.length === 1) return methods[0]!;
+    const matches = methods.map(method => ({
+        method,
+        costs: parseMethodDescriptor(method).parameterTypes.map((type, i) => conversionCost(vm, args[i], type))
+    })).filter(m => m.costs.every(Number.isFinite));
+    // Do not guess for unrelated reference types, or when each candidate
+    // needs a better conversion for a different argument.
+    const best = matches.filter(m => !matches.some(other =>
+        other.costs.every((cost, i) => cost <= m.costs[i]!) &&
+        other.costs.some((cost, i) => cost < m.costs[i]!)));
+    if (best.length === 1) return best[0]!.method;
+    const names = methods.map(m => explicitName(name, m));
+    throw new TypeError(`${best.length ? "Ambiguous" : "No matching"} overload for ${name}. Use ${names.join(" or ")}`);
+}
 
-                for (let i = 0; i < methods.length; ++i) {
-                    let method = methods[i]!;
-                    let desc = parseMethodDescriptor(method);
-                    let newName = `${name}_$${desc.parameterTypes.map(stringifyParameter).join('$')}`;
+function explicitName(name: string, method: MethodInfo) {
+    return `${name}_$${parseMethodDescriptor(method).parameterTypes.map(stringifyParameter).join('$')}`;
+}
 
-                    this.grouped.set(newName, new Map([[argc, [method]]]));
-                }
-
-                group.delete(argc);
+function installMethods(vm: BovineVM<any>, target: object, methods: MethodInfo[]) {
+    const groups = new Map<string, Map<number, MethodInfo[]>>();
+    function add(name: string, method: MethodInfo) {
+        const argc = parseMethodDescriptor(method).parameterTypes.length;
+        if (!groups.has(name)) groups.set(name, new Map());
+        const group = groups.get(name)!;
+        if (!group.has(argc)) group.set(argc, []);
+        const candidates = group.get(argc)!;
+        // A compiler-generated bridge can share the original parameter
+        // descriptor while changing the return type.
+        const params = method.descriptor.split(')')[0];
+        const same = candidates.findIndex(m => m.descriptor.split(')')[0] === params);
+        if (same < 0) candidates.push(method);
+        else if (candidates[same]!.accessFlags & 0x0040) candidates[same] = method;
+    }
+    for (const method of methods) {
+        const name = method.name === 'drop' && !(method.accessFlags & 0x0008) ? 'drop$' : method.name;
+        add(name, method);
+    }
+    for (const [name, group] of [...groups]) {
+        for (const candidates of group.values()) {
+            if (candidates.length > 1) {
+                for (const method of candidates) add(explicitName(name, method), method);
             }
         }
     }
-
-    createImpls(static_: boolean): string {
-        let impls: string[] = [];
-        this.flattenCollisions();
-
-        function escape(name: string) {
-            return JSON.stringify(name);
-        }
-
-        // For each NAME, generate an implementation which checks the # of args, then calls the appropriate method
-        for (let [name, group] of this.grouped.entries()) {
-            const isCtor = name.startsWith("<init>");
-            const staticLike = static_ || isCtor;
-            const maybeStatic = staticLike ? 'static' : '';
-            const maybeThis = staticLike ? '' : 'this,';
-            const runner = isCtor ? "_runConstructor" : "_runMethod";
-            let impl = `${maybeStatic} ${escape(name)} () {
-                let i = 0;
-                switch (arguments.length) {
-                    ${[...group.entries()].map(([argc, method]) => {
-                const m = method[0];
-                return `case ${argc}: { i = ${m!.index}; break; }`;
-            }).join('\n')}
-                    default:
-                    throw new RangeError("Invalid number of arguments (expected one of ${[...group.keys()].join(', ')}, got " + arguments.length + ")");
+    for (const [name, group] of groups) {
+        Object.defineProperty(target, name, {
+            configurable: true, writable: true,
+            value(this: BaseHandle, ...args: unknown[]) {
+                vm.assertLive();
+                const candidates = group.get(args.length);
+                if (!candidates) {
+                    throw new RangeError(`Invalid number of arguments (expected one of ${[...group.keys()].join(', ')}, got ${args.length})`);
                 }
+                const method = resolveOverload(vm, name, candidates, args);
                 const thread = vm.getActiveThread();
-                return thread.${runner}(methods[i], ${maybeThis} ...arguments);
-            }`;
-            impls.push(impl);
-        }
-
-        return impls.join('\n');
+                if (method.name === '<init>') return thread._runConstructor(method, ...args);
+                return method.accessFlags & 0x0008
+                    ? thread._runMethod(method, ...args)
+                    : thread._runMethod(method, this, ...args);
+            }
+        });
     }
 }
 
-interface HandleConstructor {
-    new (): typeof BaseHandle;
-}
-
-function createClassImpl<Classes>(vm: BovineVM<Classes>, bjvm_classdesc_ptr: number): HandleConstructor {
+function createClassImpl<Classes>(vm: BovineVM<Classes>, bjvm_classdesc_ptr: number) {
     const module = vm._module;
     const classInfoStr = module._ffi_get_class_json(bjvm_classdesc_ptr);
     const info = module.UTF8ToString(classInfoStr);
-    const classInfo: ClassInfo = JSON.parse(info);
     module._free(classInfoStr);
-
-    const instanceResolver = new OverloadResolver();
-    const staticResolver = new OverloadResolver();
-
-    // Static methods
-    for (let i = 0 ; i < classInfo.methods.length; ++i) {
-        let method = classInfo.methods[i]!;
-        if (!(method.accessFlags & 0x0001)) {
-            continue;
-        }
-        if (method.accessFlags & 0x0008) {
-            staticResolver.addMethod(method);
-        } else {
-            instanceResolver.addMethod(method);
-        }
-    }
-
-    let arrayMethods = `get(index) { return vm.createThread().readArray(this, index); } get length() { return vm.createThread().getArrayLength(this); }`;
-
-    const cow = binaryNameToJSName(classInfo.binaryName);
-    const body = `return class ${cow} extends BaseHandle {
-    ${instanceResolver.createImpls(false)}
-    ${staticResolver.createImpls(true)}
-    ${arrayMethods}
-    };`;
-
-    const Class = new Function("name", "BaseHandle", "vm", "methods", body)(classInfo.binaryName, BaseHandle, vm, classInfo.methods);
+    const classInfo: ClassInfo = JSON.parse(info);
+    const Class = class extends BaseHandle {};
     Object.defineProperty(Class, 'name', { value: classInfo.binaryName });
-
+    const methods = classInfo.methods.filter(m => m.accessFlags & 0x0001);
+    const staticLike = (m: MethodInfo) => !!(m.accessFlags & 0x0008) || m.name === '<init>';
+    installMethods(vm, Class, methods.filter(staticLike));
+    installMethods(vm, Class.prototype, methods.filter(m => !staticLike(m)));
+    if (classInfo.binaryName.startsWith('[')) {
+        Object.defineProperties(Class.prototype, {
+            get: { value(this: BaseHandle, index: number) { return vm.getActiveThread().readArray(this, index); } },
+            length: { get(this: BaseHandle) { return vm.getActiveThread().getArrayLength(this); } }
+        });
+    }
     return Class;
 }
 
 export class BovineVM<Classes> {
-    _module: MainModule;
+    private closed = false;
+    private outputDepth = 0;
+    private callbacks: number[] = [];
+
+    get disposed() { return this.closed; }
+
+    assertLive() {
+        if (this.closed) throw new Error("The VM has been disposed");
+    }
+
+    // Threads, handles and generated classes may outlive their VM. Gate
+    // access centrally before they can use stale pointers in a reused heap.
+    get _module(): MainModule {
+        this.assertLive();
+        return this.os._module;
+    }
+
     options: VMOptions;
     unregistrationTokens: Array<{}> = [];
 
-    readonly ptr: number;
+    readonly ptr: number = 0;
     private os: BovineOS;
     private activeThread: BovineThread<Classes>;
     private primordialThread: BovineThread<Classes>;
@@ -639,69 +670,83 @@ export class BovineVM<Classes> {
     private stdout: (bytes: Uint8Array) => void | null;
     private stderr: (bytes: Uint8Array) => void | null;
 
-    private boundOnStdout: any;
-    private boundOnStderr: any;
-
     handleRegistry: FinalizationRegistry<number> = new FinalizationRegistry((index: number) => {
-        this._module._drop_js_handle(this.ptr, index);
+        if (!this.closed) this._module._drop_js_handle(this.ptr, index);
     });
     private namedClasses: Map<number /* bjvm_classdesc* */, any> = new Map();
 
     constructor(os: BovineOS, options: VMOptions) {
         this.os = os;
-        this._module = os._module;
         this.options = options;
-
-        let classpath = this._module._malloc(options.classpath.length + 1);
+        const module = os._module;
+        const heapSize = options.heapSize ?? DEFAULT_HEAP_SIZE;
+        if (!Number.isSafeInteger(heapSize) || heapSize <= 0 || heapSize > 0xfffff000)
+            throw new RangeError("Invalid VM heap size");
+        if (options.classpath.includes("\0")) throw new TypeError("Classpath contains a NUL character");
+        let failure = "";
+        this.stderr = bytes => { failure += new TextDecoder().decode(bytes); };
+        const path = new TextEncoder().encode(options.classpath);
+        const classpath = module._malloc(path.length + 1);
         maybeOutOfMemory(classpath);
+        try {
+            module.HEAPU8.set(path, classpath);
+            module.HEAPU8[classpath + path.length] = 0;
+            this.callbacks.push(module.addFunction(this.onStdout.bind(this), 'viii'));
+            this.callbacks.push(module.addFunction(this.onStderr.bind(this), 'viii'));
+            this.ptr = module._ffi_create_vm(classpath, heapSize,
+                this.callbacks[0]!, this.callbacks[1]!);
+            if (!this.ptr) throw new Error(failure || "Failed to create VM");
 
-        new TextEncoder().encodeInto(options.classpath,
-            new Uint8Array(this._module.HEAPU8.buffer, classpath, options.classpath.length));
-        this._module.HEAPU8[classpath + options.classpath.length] = 0;  // zero-terminate
-
-        this.boundOnStderr = this.onStderr.bind(this);
-        this.boundOnStdout = this.onStdout.bind(this);
-
-        this.ptr = this._module._ffi_create_vm(classpath, options.heapSize ?? DEFAULT_HEAP_SIZE,
-            this._module.addFunction(this.boundOnStdout, 'viii'), this._module.addFunction(this.boundOnStderr, 'viii'));
-        this._module._free(classpath);
-        if (this.ptr === 0) {
-            throw new Error("Failed to create VM");
+            this.scheduler = module._ffi_create_rr_scheduler(this.ptr);
+            if (!this.scheduler) throw new Error("Failed to create scheduler");
+            this.setPreemptionFrequencyUs(options.preemptionFrequencyUs ?? 8000);
+            this.sliceStart = performance.now();
+            this.primordialThread = this.createThread();
+            this.activeThread = this.primordialThread;
+            this.stderr = os.options.stderr ?? forwardBytes(x => console.error(x));
+            this.stdout = os.options.stdout ?? forwardBytes(x => console.log(x));
+        } catch (error) {
+            this.dispose();
+            throw error;
+        } finally {
+            module._free(classpath);
         }
-
-        this.scheduler = this._module._ffi_create_rr_scheduler(this.ptr);
-        this.primordialThread = this.createThread();
-        this.activeThread = this.primordialThread;
-
-        this.stderr = os.options.stderr ?? forwardBytes(x => console.error(x));
-        this.stdout = os.options.stdout ?? forwardBytes(x => console.log(x));
     }
 
     setPreemptionFrequencyUs(us: number) {
         this._module._ffi_set_preemption_frequency_usec(this.scheduler, us);
     }
 
-    private onStdout(bufPointer: number, len: number) {
+    private writeOutput(write: (bytes: Uint8Array) => void, bufPointer: number, len: number) {
+        if (this.closed) return;
+        ++this.outputDepth;
         try {
-            this.stdout?.(new Uint8Array(this.os._module.HEAPU8.buffer, bufPointer, len));
-        } catch (e) { /* suppress error as it will break the VM to unwind */ }
-    }
-
-    private onStderr(bufPointer: number, len: number) {
-        try {
-            this.stderr?.(new Uint8Array(this.os._module.HEAPU8.buffer, bufPointer, len));
-        } catch (e) {
-
+            write?.(new Uint8Array(this.os._module.HEAPU8.buffer, bufPointer, len));
+        } catch {
+            // An output hook must never unwind the active Wasm call.
+        } finally {
+            --this.outputDepth;
         }
     }
 
+    private onStdout(bufPointer: number, len: number) {
+        this.writeOutput(this.stdout, bufPointer, len);
+    }
+
+    private onStderr(bufPointer: number, len: number) {
+        this.writeOutput(this.stderr, bufPointer, len);
+    }
+
     createThread(): BovineThread<Classes> {
-        let threadPtr = this._module._ffi_create_thread(this.ptr);
+        const threadPtr = this._module._ffi_create_thread(this.ptr);
+        this.assertLive();
+        if (!threadPtr) throw new Error("Failed to create VM thread");
         const thread = new BovineThread(this, threadPtr);
         return thread;
     }
 
     getActiveThread() {
+        this.assertLive();
         return this.activeThread;
     }
 
@@ -722,6 +767,7 @@ export class BovineVM<Classes> {
      * @param thread
      */
     setActiveThread(thread: BovineThread<Classes> | null) {
+        this.assertLive();
         if (thread === null) {
             this.activeThread = this.primordialThread;
         } else if (thread.vm !== this) {
@@ -732,6 +778,7 @@ export class BovineVM<Classes> {
     }
 
     getClassForDescriptor(classdesc: number): any {
+        this.assertLive();
         if (this.namedClasses.has(classdesc)) {
             return this.namedClasses.get(classdesc);
         }
@@ -742,6 +789,7 @@ export class BovineVM<Classes> {
     }
 
     createHandle(ptr: number, overrideStringConversion = false): BaseHandle | string | null {
+        this.assertLive();
         if (ptr === 0) return null;
         const module = this._module;
 
@@ -785,86 +833,140 @@ export class BovineVM<Classes> {
         throw handle;
     }
 
-    loadClass<C extends ValidClassName<Classes>>(name: C): LoadClass<C> {
-        let namePtr = this._module._malloc(name.length + 1);
-        new TextEncoder().encodeInto(name, new Uint8Array(this._module.HEAPU8.buffer, namePtr, name.length));
-        this._module.HEAPU8[namePtr + name.length] = 0;
-        let ptr = this._module._ffi_get_class(this.activeThread.ptr, namePtr);
-        if (!ptr) {
-            this.throwThreadException();
+    private classPointer(name: string): number {
+        const module = this._module;
+        const bytes = new TextEncoder().encode(name);
+        const namePtr = module._malloc(bytes.length + 1);
+        maybeOutOfMemory(namePtr);
+        try {
+            module.HEAPU8.set(bytes, namePtr);
+            module.HEAPU8[namePtr + bytes.length] = 0;
+            const descriptor = module._ffi_get_class(this.activeThread.ptr, namePtr);
+            if (!descriptor) {
+                this.throwThreadException();
+                throw new Error("Class not found: " + name);
+            }
+            return descriptor;
+        } finally {
+            module._free(namePtr);
         }
-        const clazz = this.getClassForDescriptor(ptr);
-        this._module._free(namePtr);
-        return clazz;
+    }
+
+    isInstance(value: BaseHandle, name: string): boolean {
+        const descriptor = this.classPointer(name);
+        return !!this._module._ffi_instanceof(ptr(value), descriptor);
+    }
+
+    loadClass<C extends ValidClassName<Classes>>(name: C): LoadClass<C> {
+        return this.getClassForDescriptor(this.classPointer(name));
     }
 
     scheduler: number = 0;
-    timeout: ReturnType<typeof setTimeout> = -1 as any; // if not -1, then a scheduler step is scheduled
+    private timeout?: ReturnType<typeof setTimeout>;
+    private deadline = Infinity;
+    private queued = false;
+    private sliceStart = 0;
+    private pending = new Map<number, Map<number, (completed: boolean) => void>>();
 
-    waitingForYield: number = 0;
-    pending: Function[] = [];  // hook here to be called every time the timeout fires
-
-    scheduleTimeout(waitUs: number = 0) {
-        const module = this._module;
-        if (this.waitingForYield > waitUs && this.timeout !== -1 as unknown as ReturnType<typeof setTimeout>) {
-            clearTimeout(this.timeout);
-            this.timeout = -1 as unknown as ReturnType<typeof setTimeout>;
-        }
-        if (this.timeout === -1 as unknown as ReturnType<typeof setTimeout>) {
-            this.timeout = setTimeout(() => {
-                this.timeout = -1 as unknown as ReturnType<typeof setTimeout>;
-                const status = module._ffi_rr_scheduler_step(this.scheduler);
-                if (status !== 0) {
-                    const waitUs = module._ffi_rr_scheduler_wait_for_us(this.scheduler);
-                    this.scheduleTimeout(this.waitingForYield = waitUs);
-                }
-                for (let i = 0; i < this.pending.length; i++) {
-                    this.pending[i]!();
-                }
-                this.pending.length = 0;
-            }, waitUs / 1000);
+    // Resolve only the FIFO head of each Java thread. Pending calls keep
+    // their original promise until completion, including across long sleeps.
+    private flushReady() {
+        for (const [thread, queue] of this.pending) {
+            for (const [record, finish] of queue) {
+                if (!this._module._ffi_rr_record_is_ready(record)) break;
+                queue.delete(record);
+                finish(true);
+            }
+            if (!queue.size) this.pending.delete(thread);
         }
     }
 
-    // Low-level method scheduling apparatus
-    scheduleMethod(thread: BovineThread<Classes>, method: MethodInfo, argsPtr: number):
-        { record: number, waitForResolution: Promise<boolean>, cancelResolution: () => void } {
-        const module = this._module;
-        let record = module._ffi_rr_schedule(thread.ptr, method.methodPointer, argsPtr);
-        let cancelled = false;
-        let resolve_: Function;
+    private step = () => {
+        if (this.closed) return; // already-queued microtask
+        this.queued = false;
+        this.timeout = undefined;
+        this.deadline = Infinity;
+        const status = this._module._ffi_rr_scheduler_step(this.scheduler);
+        if (this.closed) return; // disposed from an output hook
+        this.flushReady();
+        if (status !== 0) {
+            // The unsigned microsecond count crosses the Wasm boundary as i32.
+            this.scheduleTimeout(this._module._ffi_rr_scheduler_wait_for_us(this.scheduler) >>> 0);
+        }
+    };
 
-        const waitForResolution = (async () => {
-            while (!module._ffi_rr_record_is_ready(record)) {
-                if (cancelled) {
-                    return false;
-                }
+    // Coalesce runnable calls into a short slice without imposing browser
+    // timer clamping on each Java invocation. Yield periodically for UI and
+    // other events. A newly runnable thread can preempt an existing sleep.
+    scheduleTimeout(waitUs = 0) {
+        if (this.closed || this.queued) return;
+        const now = performance.now();
+        const delay = Math.ceil(waitUs / 1000);
+        if (this.timeout !== undefined) {
+            if (this.deadline <= now + delay) return;
+            clearTimeout(this.timeout);
+            this.timeout = undefined;
+        }
+        if (delay === 0 && now - this.sliceStart < 8) {
+            this.queued = true;
+            queueMicrotask(this.step);
+        } else {
+            this.deadline = now + delay;
+            this.timeout = setTimeout(() => {
+                this.sliceStart = performance.now();
+                this.step();
+            }, delay);
+        }
+    }
 
-                this.scheduleTimeout();
-                await new Promise((resolve) => {
-                    resolve_ = resolve;
-                    this.pending.push(resolve);
-                });
-            }
-
-            return true;
-        })();
-
+    scheduleMethod(thread: BovineThread<Classes>, method: MethodInfo, argsPtr: number) {
+        const record = this._module._ffi_rr_schedule(thread.ptr, method.methodPointer, argsPtr);
+        const queue = this.pending.get(thread.ptr) ?? new Map<number, (completed: boolean) => void>();
+        this.pending.set(thread.ptr, queue);
+        const waitForResolution = new Promise<boolean>(resolve => queue.set(record, resolve));
+        this.scheduleTimeout();
         const cancelResolution = () => {
-            cancelled = true;
-            for (let i = 0; i < this.pending.length; i++) {
-                if (this.pending[i] === resolve_) {
-                    this.pending.splice(i, 1);
-                    break;
-                }
-            }
+            const finish = queue.get(record);
+            if (!finish) return;
+            queue.delete(record);
+            if (!queue.size) this.pending.delete(thread.ptr);
+            finish(false);
+            this.flushReady();
         };
-
         return { record, waitForResolution, cancelResolution };
     }
 
+    /** Cancel unfinished calls and release this VM. Other VMs on the same OS remain usable. */
     dispose() {
+        if (this.closed) return;
+        this.closed = true;
+        clearTimeout(this.timeout);
+        this.timeout = undefined;
+        for (const queue of this.pending.values()) {
+            for (const finish of queue.values()) finish(false);
+            queue.clear();
+        }
+        this.pending.clear();
+        this.namedClasses.clear();
+        for (const token of this.unregistrationTokens) {
+            if (token) this.handleRegistry.unregister(token);
+        }
+        this.unregistrationTokens.length = 0;
 
+        const release = () => {
+            const module = this.os._module;
+            try {
+                if (this.ptr) module._ffi_free_vm(this.ptr);
+            } finally {
+                this.scheduler = 0;
+                for (const index of this.callbacks) module.removeFunction(index);
+                this.callbacks.length = 0;
+            }
+        };
+        // A stdout/stderr hook runs inside the VM. Wait for its Wasm
+        // stack to unwind before freeing frames or removing the callback.
+        if (this.outputDepth) queueMicrotask(release);
+        else release();
     }
 }
 
@@ -905,33 +1007,25 @@ export async function makeBovineOS(options: BovineOSOptions): Promise<BovineOS> 
             }
         });
 
-        const contentLength = response.headers.get('Content-Length');
-        const total = contentLength ? parseInt(contentLength) : 0;
+        if (!response.ok) throw new Error(`Could not load ${file} (HTTP ${response.status})`);
 
-        const reader = response.body?.getReader()!;
-        let loaded = 0;
-        const data = new Uint8Array(total);
-        while (true) {
-            const {done, value} = await reader.read();
-            if (done)
-                break;
-            try {
-                data.set(value, loaded);
-            } catch (e) {
-                console.log(`failed to load ${file}`)
-            }
-            loaded += value.length;
-            totalLoaded += value.length;
-            options.progress?.(totalLoaded, TOTAL_BYTES);
+        // Fetch decodes gzip and Brotli before exposing the body. The wire
+        // Content-Length can be smaller than the decoded file, or absent.
+        let body = response;
+        const progress = options.progress;
+        if (progress && response.body) {
+            body = new Response(response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+                transform(chunk, controller) {
+                    totalLoaded += chunk.byteLength;
+                    progress(totalLoaded, TOTAL_BYTES);
+                    controller.enqueue(chunk);
+                }
+            })));
         }
-        // Insert into the DB
-        // await addFile(db, file, data);
-        return {file, data};
+        return {file, data: new Uint8Array(await body.arrayBuffer())};
     });
 
-    // Wait for all requests to finish
-    const results = await Promise.all(requests);
-    const module = await modulePromise;
+    const [results, module] = await Promise.all([Promise.all(requests), modulePromise]);
 
     let existingFolders: Set<string> = new Set();
     let existingFiles: Set<string> = new Set();

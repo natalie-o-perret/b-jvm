@@ -1,0 +1,13 @@
+{
+  "name": "bovine-browser-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node run.mjs",
+    "benchmark": "node run.mjs --benchmark"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "playwright-core": "1.66.1"
+  }
+}

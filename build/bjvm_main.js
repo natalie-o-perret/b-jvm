@@ -255,6 +255,15 @@ var HEAP,
 
 var runtimeInitialized = false;
 
+// Prefix of data URIs emitted by SINGLE_FILE and related options.
+var dataURIPrefix = 'data:application/octet-stream;base64,';
+
+/**
+ * Indicates whether filename is a base64 data URI.
+ * @noinline
+ */
+var isDataURI = (filename) => filename.startsWith(dataURIPrefix);
+
 /**
  * Indicates whether filename is delivered via file protocol (as opposed to http/https)
  * @noinline
@@ -322,18 +331,6 @@ function legacyModuleProp(prop, newName, incoming=true) {
       get() {
         let extra = incoming ? ' (the initial value can be provided on Module, but after startup the value is only looked for on a local variable of that name)' : '';
         abort(`\`Module.${prop}\` has been replaced by \`${newName}\`` + extra);
-
-      }
-    });
-  }
-}
-
-function consumedModuleProp(prop) {
-  if (!Object.getOwnPropertyDescriptor(Module, prop)) {
-    Object.defineProperty(Module, prop, {
-      configurable: true,
-      set() {
-        abort(`Attempt to set \`Module.${prop}\` after it has already been processed.  This can happen, for example, when code is injected via '--post-js' rather than '--pre-js'`);
 
       }
     });
@@ -456,6 +453,12 @@ assert(typeof Int32Array != 'undefined' && typeof Float64Array !== 'undefined' &
 assert(!Module['wasmMemory'], 'Use of `wasmMemory` detected.  Use -sIMPORTED_MEMORY to define wasmMemory externally');
 assert(!Module['INITIAL_MEMORY'], 'Detected runtime INITIAL_MEMORY setting.  Use -sIMPORTED_MEMORY to define wasmMemory dynamically');
 
+var __ATPRERUN__  = []; // functions called before the runtime is initialized
+var __ATINIT__    = []; // functions called during startup
+var __ATMAIN__    = []; // functions called when main() is to be run
+var __ATEXIT__    = []; // functions called during shutdown
+var __ATPOSTRUN__ = []; // functions called after the main() is called
+
 function preRun() {
   if (Module['preRun']) {
     if (typeof Module['preRun'] == 'function') Module['preRun'] = [Module['preRun']];
@@ -463,8 +466,7 @@ function preRun() {
       addOnPreRun(Module['preRun'].shift());
     }
   }
-  consumedModuleProp('preRun');
-  callRuntimeCallbacks(onPreRuns);
+  callRuntimeCallbacks(__ATPRERUN__);
 }
 
 function initRuntime() {
@@ -474,15 +476,13 @@ function initRuntime() {
   checkStackCookie();
 
   
-
-  wasmExports['__wasm_call_ctors']();
-
-  
+  callRuntimeCallbacks(__ATINIT__);
 }
 
 function preMain() {
   checkStackCookie();
   
+  callRuntimeCallbacks(__ATMAIN__);
 }
 
 function postRun() {
@@ -494,9 +494,27 @@ function postRun() {
       addOnPostRun(Module['postRun'].shift());
     }
   }
-  consumedModuleProp('postRun');
 
-  callRuntimeCallbacks(onPostRuns);
+  callRuntimeCallbacks(__ATPOSTRUN__);
+}
+
+function addOnPreRun(cb) {
+  __ATPRERUN__.unshift(cb);
+}
+
+function addOnInit(cb) {
+  __ATINIT__.unshift(cb);
+}
+
+function addOnPreMain(cb) {
+  __ATMAIN__.unshift(cb);
+}
+
+function addOnExit(cb) {
+}
+
+function addOnPostRun(cb) {
+  __ATPOSTRUN__.unshift(cb);
 }
 
 // A counter of dependencies for calling run(). If we need to
@@ -625,7 +643,11 @@ function createExportWrapper(name, nargs) {
 var wasmBinaryFile;
 function findWasmBinary() {
   if (Module['locateFile']) {
-    return locateFile('bjvm_main.wasm');
+    var f = 'bjvm_main.wasm';
+    if (!isDataURI(f)) {
+      return locateFile(f);
+    }
+    return f;
   }
   // Use bundler-friendly `new URL(..., import.meta.url)` pattern; works in browsers too.
   return new URL('bjvm_main.wasm', import.meta.url).href;
@@ -674,7 +696,9 @@ async function instantiateArrayBuffer(binaryFile, imports) {
 }
 
 async function instantiateAsync(binary, binaryFile, imports) {
-  if (!binary && typeof WebAssembly.instantiateStreaming == 'function'
+  if (!binary &&
+      typeof WebAssembly.instantiateStreaming == 'function' &&
+      !isDataURI(binaryFile)
      ) {
     try {
       var response = fetch(binaryFile, { credentials: 'same-origin' });
@@ -720,6 +744,8 @@ async function createWasm() {
     Module['wasmTable'] = wasmTable;
     assert(wasmTable, 'table not found in wasm exports');
 
+    addOnInit(wasmExports['__wasm_call_ctors']);
+
     removeRunDependency('wasm-instantiate');
     return wasmExports;
   }
@@ -750,17 +776,13 @@ async function createWasm() {
   // Also pthreads and wasm workers initialize the wasm instance through this
   // path.
   if (Module['instantiateWasm']) {
-    return new Promise((resolve, reject) => {
-      try {
-        Module['instantiateWasm'](info, (mod, inst) => {
-          receiveInstance(mod, inst);
-          resolve(mod.exports);
-        });
-      } catch(e) {
-        err(`Module.instantiateWasm callback failed with error: ${e}`);
-        reject(e);
-      }
-    });
+    try {
+      return Module['instantiateWasm'](info, receiveInstance);
+    } catch(e) {
+      err(`Module.instantiateWasm callback failed with error: ${e}`);
+        // If instantiation fails, reject the module ready promise.
+        readyPromiseReject(e);
+    }
   }
 
   wasmBinaryFile ??= findWasmBinary();
@@ -794,12 +816,6 @@ async function createWasm() {
         callbacks.shift()(Module);
       }
     };
-  var onPostRuns = [];
-  var addOnPostRun = (cb) => onPostRuns.unshift(cb);
-
-  var onPreRuns = [];
-  var addOnPreRun = (cb) => onPreRuns.unshift(cb);
-
 
   
     /**
@@ -1822,14 +1838,10 @@ async function createWasm() {
   };
   
   var FS = {
-  ErrnoError:class extends Error {
-        name = 'ErrnoError';
-        message = 'FS error';
-        constructor(code) {
-          super();
-          this.errno = code
-        }
+  init() {
+        FS.ensureErrnoError();
       },
+  ErrnoError:null,
   handleError(returnValue) {
         // Assume errors correspond to negative returnValues
         // since some functions like _wasmfs_open() return positive
@@ -1839,6 +1851,16 @@ async function createWasm() {
         }
   
         return returnValue;
+      },
+  ensureErrnoError() {
+        if (FS.ErrnoError) return;
+        FS.ErrnoError = /** @this{Object} */ function ErrnoError(code) {
+          this.errno = code;
+          this.message = 'FS error';
+          this.name = "ErrnoError";
+        }
+        FS.ErrnoError.prototype = new Error();
+        FS.ErrnoError.prototype.constructor = FS.ErrnoError;
       },
   createDataFile(parent, name, fileData, canRead, canWrite, canOwn) {
         FS_createDataFile(parent, name, fileData, canRead, canWrite, canOwn);
@@ -1853,11 +1875,7 @@ async function createWasm() {
           if (!wasmFSPreloadingFlushed) {
             wasmFSPreloadedDirs.push({parentPath: parent, childName: part});
           } else {
-            try {
-              FS.mkdir(current);
-            } catch (e) {
-              if (e.errno != 20) throw e;
-            }
+            FS.mkdir(current);
           }
           parent = current;
         }
@@ -2403,6 +2421,9 @@ async function createWasm() {
 
 
 
+
+  FS.init();
+  ;
 function checkIncomingModuleAPI() {
   ignoredModuleProp('fetchSettings');
 }
@@ -2484,6 +2505,8 @@ var wasmImports = {
   /** @export */
   invoke_viii,
   /** @export */
+  invoke_viiii,
+  /** @export */
   proc_exit: _proc_exit,
   /** @export */
   random_get: _random_get
@@ -2498,6 +2521,7 @@ var _ffi_clear_current_exception = Module['_ffi_clear_current_exception'] = crea
 var _ffi_get_classdesc = Module['_ffi_get_classdesc'] = createExportWrapper('ffi_get_classdesc', 1);
 var _ffi_create_rr_scheduler = Module['_ffi_create_rr_scheduler'] = createExportWrapper('ffi_create_rr_scheduler', 1);
 var _malloc = Module['_malloc'] = createExportWrapper('malloc', 1);
+var _free = Module['_free'] = createExportWrapper('free', 1);
 var _ffi_rr_scheduler_wait_for_us = Module['_ffi_rr_scheduler_wait_for_us'] = createExportWrapper('ffi_rr_scheduler_wait_for_us', 1);
 var _ffi_rr_scheduler_step = Module['_ffi_rr_scheduler_step'] = createExportWrapper('ffi_rr_scheduler_step', 1);
 var _ffi_rr_record_is_ready = Module['_ffi_rr_record_is_ready'] = createExportWrapper('ffi_rr_record_is_ready', 1);
@@ -2510,6 +2534,7 @@ var _ffi_free_execution_record = Module['_ffi_free_execution_record'] = createEx
 var _ffi_classify_array = Module['_ffi_classify_array'] = createExportWrapper('ffi_classify_array', 1);
 var _ffi_get_element_ptr = Module['_ffi_get_element_ptr'] = createExportWrapper('ffi_get_element_ptr', 3);
 var _ffi_get_array_length = Module['_ffi_get_array_length'] = createExportWrapper('ffi_get_array_length', 1);
+var _ffi_free_vm = Module['_ffi_free_vm'] = createExportWrapper('ffi_free_vm', 1);
 var _ffi_async_run = Module['_ffi_async_run'] = createExportWrapper('ffi_async_run', 3);
 var _ffi_allocate_object = Module['_ffi_allocate_object'] = createExportWrapper('ffi_allocate_object', 2);
 var _ffi_create_string = Module['_ffi_create_string'] = createExportWrapper('ffi_create_string', 3);
@@ -2520,14 +2545,20 @@ var _ffi_get_string_coder = Module['_ffi_get_string_coder'] = createExportWrappe
 var _ffi_instanceof = Module['_ffi_instanceof'] = createExportWrapper('ffi_instanceof', 2);
 var _ffi_run_step = Module['_ffi_run_step'] = createExportWrapper('ffi_run_step', 2);
 var _ffi_free_async_run_ctx = Module['_ffi_free_async_run_ctx'] = createExportWrapper('ffi_free_async_run_ctx', 1);
-var _free = Module['_free'] = createExportWrapper('free', 1);
 var _ffi_get_class_json = Module['_ffi_get_class_json'] = createExportWrapper('ffi_get_class_json', 1);
 var _ffi_set_preemption_frequency_usec = Module['_ffi_set_preemption_frequency_usec'] = createExportWrapper('ffi_set_preemption_frequency_usec', 2);
 var _main = Module['_main'] = createExportWrapper('main', 2);
 var _make_js_handle = Module['_make_js_handle'] = createExportWrapper('make_js_handle', 2);
 var _drop_js_handle = Module['_drop_js_handle'] = createExportWrapper('drop_js_handle', 2);
 var _finish_profiler = Module['_finish_profiler'] = createExportWrapper('finish_profiler', 1);
-var _set_max_calls = Module['_set_max_calls'] = createExportWrapper('set_max_calls', 1);
+var _wasm_runtime_itable_lookup = Module['_wasm_runtime_itable_lookup'] = createExportWrapper('wasm_runtime_itable_lookup', 5);
+var _wasm_runtime_allocate_object = Module['_wasm_runtime_allocate_object'] = createExportWrapper('wasm_runtime_allocate_object', 2);
+var _wasm_runtime_instanceof = Module['_wasm_runtime_instanceof'] = createExportWrapper('wasm_runtime_instanceof', 2);
+var _wasm_runtime_frem = Module['_wasm_runtime_frem'] = createExportWrapper('wasm_runtime_frem', 2);
+var _wasm_runtime_drem = Module['_wasm_runtime_drem'] = createExportWrapper('wasm_runtime_drem', 2);
+var _wasm_runtime_throw_div0 = Module['_wasm_runtime_throw_div0'] = createExportWrapper('wasm_runtime_throw_div0', 1);
+var _wasm_runtime_array_oob = Module['_wasm_runtime_array_oob'] = createExportWrapper('wasm_runtime_array_oob', 3);
+var _wasm_runtime_checkcast = Module['_wasm_runtime_checkcast'] = createExportWrapper('wasm_runtime_checkcast', 3);
 var _wasm_runtime_newarray = Module['_wasm_runtime_newarray'] = createExportWrapper('wasm_runtime_newarray', 3);
 var _wasm_runtime_anewarray = Module['_wasm_runtime_anewarray'] = createExportWrapper('wasm_runtime_anewarray', 3);
 var ___interpreter_intrinsic_void_table_base = Module['___interpreter_intrinsic_void_table_base'] = createExportWrapper('__interpreter_intrinsic_void_table_base', 0);
@@ -2614,7 +2645,6 @@ var _Module_addExportsToAll0_cb0 = Module['_Module_addExportsToAll0_cb0'] = crea
 var _Module_addExports0_cb0 = Module['_Module_addExports0_cb0'] = createExportWrapper('Module_addExports0_cb0', 5);
 var _NullPointerException_getExtendedNPEMessage_cb0 = Module['_NullPointerException_getExtendedNPEMessage_cb0'] = createExportWrapper('NullPointerException_getExtendedNPEMessage_cb0', 5);
 var _Object_hashCode_cb0 = Module['_Object_hashCode_cb0'] = createExportWrapper('Object_hashCode_cb0', 5);
-var _Object_clone_cb0 = Module['_Object_clone_cb0'] = createExportWrapper('Object_clone_cb0', 5);
 var _Object_getClass_cb0 = Module['_Object_getClass_cb0'] = createExportWrapper('Object_getClass_cb0', 5);
 var _Object_notifyAll_cb0 = Module['_Object_notifyAll_cb0'] = createExportWrapper('Object_notifyAll_cb0', 5);
 var _Object_notify_cb0 = Module['_Object_notify_cb0'] = createExportWrapper('Object_notify_cb0', 5);
@@ -2644,6 +2674,7 @@ var _System_currentTimeMillis_cb0 = Module['_System_currentTimeMillis_cb0'] = cr
 var _System_nanoTime_cb0 = Module['_System_nanoTime_cb0'] = createExportWrapper('System_nanoTime_cb0', 5);
 var _Thread_registerNatives_cb0 = Module['_Thread_registerNatives_cb0'] = createExportWrapper('Thread_registerNatives_cb0', 5);
 var _Thread_currentThread_cb0 = Module['_Thread_currentThread_cb0'] = createExportWrapper('Thread_currentThread_cb0', 5);
+var _Thread_getThreads_cb0 = Module['_Thread_getThreads_cb0'] = createExportWrapper('Thread_getThreads_cb0', 5);
 var _Thread_setPriority0_cb0 = Module['_Thread_setPriority0_cb0'] = createExportWrapper('Thread_setPriority0_cb0', 5);
 var _Thread_holdsLock_cb0 = Module['_Thread_holdsLock_cb0'] = createExportWrapper('Thread_holdsLock_cb0', 5);
 var _Thread_start0_cb0 = Module['_Thread_start0_cb0'] = createExportWrapper('Thread_start0_cb0', 5);
@@ -2660,19 +2691,21 @@ var _StackTraceElement_initStackTraceElements_cb0 = Module['_StackTraceElement_i
 var _MethodHandleNatives_registerNatives_cb0 = Module['_MethodHandleNatives_registerNatives_cb0'] = createExportWrapper('MethodHandleNatives_registerNatives_cb0', 5);
 var _MethodHandleNatives_getConstant_cb0 = Module['_MethodHandleNatives_getConstant_cb0'] = createExportWrapper('MethodHandleNatives_getConstant_cb0', 5);
 var _MethodHandleNatives_getNamedCon_cb0 = Module['_MethodHandleNatives_getNamedCon_cb0'] = createExportWrapper('MethodHandleNatives_getNamedCon_cb0', 5);
-var _MethodHandleNatives_resolve_cb0 = Module['_MethodHandleNatives_resolve_cb0'] = createExportWrapper('MethodHandleNatives_resolve_cb0', 5);
-var _MethodHandleNatives_init_cb0 = Module['_MethodHandleNatives_init_cb0'] = createExportWrapper('MethodHandleNatives_init_cb0', 5);
 var _MethodHandleNatives_objectFieldOffset_cb0 = Module['_MethodHandleNatives_objectFieldOffset_cb0'] = createExportWrapper('MethodHandleNatives_objectFieldOffset_cb0', 5);
 var _MethodHandleNatives_staticFieldBase_cb0 = Module['_MethodHandleNatives_staticFieldBase_cb0'] = createExportWrapper('MethodHandleNatives_staticFieldBase_cb0', 5);
 var _MethodHandleNatives_staticFieldOffset_cb0 = Module['_MethodHandleNatives_staticFieldOffset_cb0'] = createExportWrapper('MethodHandleNatives_staticFieldOffset_cb0', 5);
 var _MethodHandleNatives_getMembers_cb0 = Module['_MethodHandleNatives_getMembers_cb0'] = createExportWrapper('MethodHandleNatives_getMembers_cb0', 5);
 var _MethodHandleNatives_clearCallSiteContext_cb0 = Module['_MethodHandleNatives_clearCallSiteContext_cb0'] = createExportWrapper('MethodHandleNatives_clearCallSiteContext_cb0', 5);
 var _Finalizer_isFinalizationEnabled_cb0 = Module['_Finalizer_isFinalizationEnabled_cb0'] = createExportWrapper('Finalizer_isFinalizationEnabled_cb0', 5);
+var _Finalizer_reportComplete_cb0 = Module['_Finalizer_reportComplete_cb0'] = createExportWrapper('Finalizer_reportComplete_cb0', 5);
+var _Reference_hasReferencePendingList_cb0 = Module['_Reference_hasReferencePendingList_cb0'] = createExportWrapper('Reference_hasReferencePendingList_cb0', 5);
+var _PhantomReference_refersTo0_cb0 = Module['_PhantomReference_refersTo0_cb0'] = createExportWrapper('PhantomReference_refersTo0_cb0', 5);
 var _Reference_refersTo0_cb0 = Module['_Reference_refersTo0_cb0'] = createExportWrapper('Reference_refersTo0_cb0', 5);
 var _Reference_clear0_cb0 = Module['_Reference_clear0_cb0'] = createExportWrapper('Reference_clear0_cb0', 5);
 var _Reference_getAndClearReferencePendingList_cb0 = Module['_Reference_getAndClearReferencePendingList_cb0'] = createExportWrapper('Reference_getAndClearReferencePendingList_cb0', 5);
 var _Array_newArray_cb0 = Module['_Array_newArray_cb0'] = createExportWrapper('Array_newArray_cb0', 5);
 var _Array_getLength_cb0 = Module['_Array_getLength_cb0'] = createExportWrapper('Array_getLength_cb0', 5);
+var _Array_set_cb0 = Module['_Array_set_cb0'] = createExportWrapper('Array_set_cb0', 5);
 var _Array_get_cb0 = Module['_Array_get_cb0'] = createExportWrapper('Array_get_cb0', 5);
 var _Executable_getParameters0_cb0 = Module['_Executable_getParameters0_cb0'] = createExportWrapper('Executable_getParameters0_cb0', 5);
 var _Proxy_defineClass0_cb0 = Module['_Proxy_defineClass0_cb0'] = createExportWrapper('Proxy_defineClass0_cb0', 5);
@@ -2709,6 +2742,8 @@ var _Unsafe_objectFieldOffset1_cb0 = Module['_Unsafe_objectFieldOffset1_cb0'] = 
 var _Unsafe_staticFieldOffset0_cb0 = Module['_Unsafe_staticFieldOffset0_cb0'] = createExportWrapper('Unsafe_staticFieldOffset0_cb0', 5);
 var _Unsafe_staticFieldBase0_cb0 = Module['_Unsafe_staticFieldBase0_cb0'] = createExportWrapper('Unsafe_staticFieldBase0_cb0', 5);
 var _Unsafe_arrayIndexScale0_cb0 = Module['_Unsafe_arrayIndexScale0_cb0'] = createExportWrapper('Unsafe_arrayIndexScale0_cb0', 5);
+var _Unsafe_getBooleanVolatile_cb0 = Module['_Unsafe_getBooleanVolatile_cb0'] = createExportWrapper('Unsafe_getBooleanVolatile_cb0', 5);
+var _Unsafe_putBooleanVolatile_cb0 = Module['_Unsafe_putBooleanVolatile_cb0'] = createExportWrapper('Unsafe_putBooleanVolatile_cb0', 5);
 var _Unsafe_getIntVolatile_cb0 = Module['_Unsafe_getIntVolatile_cb0'] = createExportWrapper('Unsafe_getIntVolatile_cb0', 5);
 var _Unsafe_getLongVolatile_cb0 = Module['_Unsafe_getLongVolatile_cb0'] = createExportWrapper('Unsafe_getLongVolatile_cb0', 5);
 var _Unsafe_putReferenceVolatile_cb0 = Module['_Unsafe_putReferenceVolatile_cb0'] = createExportWrapper('Unsafe_putReferenceVolatile_cb0', 5);
@@ -2721,7 +2756,6 @@ var _Unsafe_compareAndSetReference_cb0 = Module['_Unsafe_compareAndSetReference_
 var _Unsafe_compareAndExchangeReference_cb0 = Module['_Unsafe_compareAndExchangeReference_cb0'] = createExportWrapper('Unsafe_compareAndExchangeReference_cb0', 5);
 var _Unsafe_addressSize_cb0 = Module['_Unsafe_addressSize_cb0'] = createExportWrapper('Unsafe_addressSize_cb0', 5);
 var _Unsafe_allocateMemory0_cb0 = Module['_Unsafe_allocateMemory0_cb0'] = createExportWrapper('Unsafe_allocateMemory0_cb0', 5);
-var _Unsafe_allocateInstance_cb0 = Module['_Unsafe_allocateInstance_cb0'] = createExportWrapper('Unsafe_allocateInstance_cb0', 5);
 var _Unsafe_freeMemory0_cb0 = Module['_Unsafe_freeMemory0_cb0'] = createExportWrapper('Unsafe_freeMemory0_cb0', 5);
 var _Unsafe_putLong_cb1 = Module['_Unsafe_putLong_cb1'] = createExportWrapper('Unsafe_putLong_cb1', 5);
 var _Unsafe_putLong_cb2 = Module['_Unsafe_putLong_cb2'] = createExportWrapper('Unsafe_putLong_cb2', 5);
@@ -2757,6 +2791,7 @@ var _Perf_createLong_cb0 = Module['_Perf_createLong_cb0'] = createExportWrapper(
 var _ConstantPool_getUTF8At0_cb0 = Module['_ConstantPool_getUTF8At0_cb0'] = createExportWrapper('ConstantPool_getUTF8At0_cb0', 5);
 var _ConstantPool_getIntAt0_cb0 = Module['_ConstantPool_getIntAt0_cb0'] = createExportWrapper('ConstantPool_getIntAt0_cb0', 5);
 var _ConstantPool_getDoubleAt0_cb0 = Module['_ConstantPool_getDoubleAt0_cb0'] = createExportWrapper('ConstantPool_getDoubleAt0_cb0', 5);
+var _ConstantPool_getFloatAt0_cb0 = Module['_ConstantPool_getFloatAt0_cb0'] = createExportWrapper('ConstantPool_getFloatAt0_cb0', 5);
 var _ConstantPool_getLongAt0_cb0 = Module['_ConstantPool_getLongAt0_cb0'] = createExportWrapper('ConstantPool_getLongAt0_cb0', 5);
 var _Reflection_getCallerClass_cb0 = Module['_Reflection_getCallerClass_cb0'] = createExportWrapper('Reflection_getCallerClass_cb0', 5);
 var _Reflection_getClassAccessFlags_cb0 = Module['_Reflection_getClassAccessFlags_cb0'] = createExportWrapper('Reflection_getClassAccessFlags_cb0', 5);
@@ -2780,6 +2815,7 @@ var _UnixNativeDispatcher_readdir0_cb0 = Module['_UnixNativeDispatcher_readdir0_
 var _UnixNativeDispatcher_closedir_cb0 = Module['_UnixNativeDispatcher_closedir_cb0'] = createExportWrapper('UnixNativeDispatcher_closedir_cb0', 5);
 var _UnixNativeDispatcher_open0_cb0 = Module['_UnixNativeDispatcher_open0_cb0'] = createExportWrapper('UnixNativeDispatcher_open0_cb0', 5);
 var _UnixNativeDispatcher_access0_cb0 = Module['_UnixNativeDispatcher_access0_cb0'] = createExportWrapper('UnixNativeDispatcher_access0_cb0', 5);
+var _UnixNativeDispatcher_realpath0_cb0 = Module['_UnixNativeDispatcher_realpath0_cb0'] = createExportWrapper('UnixNativeDispatcher_realpath0_cb0', 5);
 var _UnixFileDispatcherImpl_size0_cb0 = Module['_UnixFileDispatcherImpl_size0_cb0'] = createExportWrapper('UnixFileDispatcherImpl_size0_cb0', 5);
 var _UnixFileDispatcherImpl_allocationGranularity0_cb0 = Module['_UnixFileDispatcherImpl_allocationGranularity0_cb0'] = createExportWrapper('UnixFileDispatcherImpl_allocationGranularity0_cb0', 5);
 var _UnixFileDispatcherImpl_map0_cb0 = Module['_UnixFileDispatcherImpl_map0_cb0'] = createExportWrapper('UnixFileDispatcherImpl_map0_cb0', 5);
@@ -2801,8 +2837,7 @@ var _emscripten_stack_init = wasmExports['emscripten_stack_init']
 var _emscripten_stack_get_free = wasmExports['emscripten_stack_get_free']
 var __emscripten_stack_restore = wasmExports['_emscripten_stack_restore']
 var __emscripten_stack_alloc = wasmExports['_emscripten_stack_alloc']
-var __wasmfs_fetch_get_file_url = createExportWrapper('_wasmfs_fetch_get_file_url', 1);
-var __wasmfs_fetch_get_chunk_size = createExportWrapper('_wasmfs_fetch_get_chunk_size', 1);
+var __wasmfs_fetch_get_file_path = createExportWrapper('_wasmfs_fetch_get_file_path', 1);
 var __wasmfs_read_file = createExportWrapper('_wasmfs_read_file', 1);
 var __wasmfs_write_file = createExportWrapper('_wasmfs_write_file', 3);
 var __wasmfs_mkdir = createExportWrapper('_wasmfs_mkdir', 2);
@@ -2845,269 +2880,278 @@ var __wasmfs_node_record_dirent = createExportWrapper('_wasmfs_node_record_diren
 var __wasmfs_opfs_record_entry = createExportWrapper('_wasmfs_opfs_record_entry', 3);
 var _wasmfs_create_file = createExportWrapper('wasmfs_create_file', 3);
 var _wasmfs_flush = createExportWrapper('wasmfs_flush', 0);
-var _NATIVE_INFO_Console_istty_0 = Module['_NATIVE_INFO_Console_istty_0'] = 5083932;
-var _NATIVE_INFO_Console_encoding_0 = Module['_NATIVE_INFO_Console_encoding_0'] = 5083964;
-var _NATIVE_INFO_FileDescriptor_initIDs_0 = Module['_NATIVE_INFO_FileDescriptor_initIDs_0'] = 5083996;
-var _NATIVE_INFO_FileDescriptor_set_0 = Module['_NATIVE_INFO_FileDescriptor_set_0'] = 5084028;
-var _NATIVE_INFO_FileDescriptor_getHandle_0 = Module['_NATIVE_INFO_FileDescriptor_getHandle_0'] = 5084060;
-var _NATIVE_INFO_FileDescriptor_getAppend_0 = Module['_NATIVE_INFO_FileDescriptor_getAppend_0'] = 5084092;
-var _NATIVE_INFO_FileDescriptor_close0_0 = Module['_NATIVE_INFO_FileDescriptor_close0_0'] = 5084124;
-var _NATIVE_INFO_FileInputStream_initIDs_0 = Module['_NATIVE_INFO_FileInputStream_initIDs_0'] = 5084156;
-var _NATIVE_INFO_FileInputStream_open0_0 = Module['_NATIVE_INFO_FileInputStream_open0_0'] = 5084188;
-var _NATIVE_INFO_FileInputStream_read0_0 = Module['_NATIVE_INFO_FileInputStream_read0_0'] = 5084220;
-var _NATIVE_INFO_FileInputStream_readBytes_0 = Module['_NATIVE_INFO_FileInputStream_readBytes_0'] = 5084252;
-var _NATIVE_INFO_FileInputStream_close0_0 = Module['_NATIVE_INFO_FileInputStream_close0_0'] = 5084284;
-var _NATIVE_INFO_FileInputStream_available0_0 = Module['_NATIVE_INFO_FileInputStream_available0_0'] = 5084316;
-var _NATIVE_INFO_FileOutputStream_initIDs_0 = Module['_NATIVE_INFO_FileOutputStream_initIDs_0'] = 5084348;
-var _NATIVE_INFO_FileOutputStream_writeBytes_0 = Module['_NATIVE_INFO_FileOutputStream_writeBytes_0'] = 5084380;
-var _NATIVE_INFO_FileOutputStream_close0_0 = Module['_NATIVE_INFO_FileOutputStream_close0_0'] = 5084412;
-var _NATIVE_INFO_ObjectStreamClass_initNative_0 = Module['_NATIVE_INFO_ObjectStreamClass_initNative_0'] = 5084444;
-var _NATIVE_INFO_RandomAccessFile_initIDs_0 = Module['_NATIVE_INFO_RandomAccessFile_initIDs_0'] = 5084476;
-var _NATIVE_INFO_RandomAccessFile_open0_0 = Module['_NATIVE_INFO_RandomAccessFile_open0_0'] = 5084508;
-var _NATIVE_INFO_RandomAccessFile_read0_0 = Module['_NATIVE_INFO_RandomAccessFile_read0_0'] = 5084540;
-var _NATIVE_INFO_RandomAccessFile_seek0_0 = Module['_NATIVE_INFO_RandomAccessFile_seek0_0'] = 5084572;
-var _NATIVE_INFO_RandomAccessFile_getFilePointer_0 = Module['_NATIVE_INFO_RandomAccessFile_getFilePointer_0'] = 5084604;
-var _NATIVE_INFO_RandomAccessFile_close0_0 = Module['_NATIVE_INFO_RandomAccessFile_close0_0'] = 5084636;
-var _NATIVE_INFO_RandomAccessFile_length0_0 = Module['_NATIVE_INFO_RandomAccessFile_length0_0'] = 5084668;
-var _NATIVE_INFO_RandomAccessFile_readBytes0_0 = Module['_NATIVE_INFO_RandomAccessFile_readBytes0_0'] = 5084700;
-var _NATIVE_INFO_UnixFileSystem_initIDs_0 = Module['_NATIVE_INFO_UnixFileSystem_initIDs_0'] = 5084732;
-var _NATIVE_INFO_UnixFileSystem_checkAccess0_0 = Module['_NATIVE_INFO_UnixFileSystem_checkAccess0_0'] = 5084764;
-var _NATIVE_INFO_UnixFileSystem_getBooleanAttributes0_0 = Module['_NATIVE_INFO_UnixFileSystem_getBooleanAttributes0_0'] = 5084796;
-var _NATIVE_INFO_UnixFileSystem_canonicalize0_0 = Module['_NATIVE_INFO_UnixFileSystem_canonicalize0_0'] = 5084828;
-var _NATIVE_INFO_UnixFileSystem_getLastModifiedTime_0 = Module['_NATIVE_INFO_UnixFileSystem_getLastModifiedTime_0'] = 5084860;
-var _NATIVE_INFO_Class_registerNatives_0 = Module['_NATIVE_INFO_Class_registerNatives_0'] = 5084892;
-var _NATIVE_INFO_Class_getPrimitiveClass_0 = Module['_NATIVE_INFO_Class_getPrimitiveClass_0'] = 5084924;
-var _NATIVE_INFO_Class_getEnclosingMethod0_0 = Module['_NATIVE_INFO_Class_getEnclosingMethod0_0'] = 5084956;
-var _NATIVE_INFO_Class_getDeclaringClass0_0 = Module['_NATIVE_INFO_Class_getDeclaringClass0_0'] = 5084988;
-var _NATIVE_INFO_Class_getComponentType_0 = Module['_NATIVE_INFO_Class_getComponentType_0'] = 5085020;
-var _NATIVE_INFO_Class_getModifiers_0 = Module['_NATIVE_INFO_Class_getModifiers_0'] = 5085052;
-var _NATIVE_INFO_Class_getSuperclass_0 = Module['_NATIVE_INFO_Class_getSuperclass_0'] = 5085084;
-var _NATIVE_INFO_Class_getClassLoader_0 = Module['_NATIVE_INFO_Class_getClassLoader_0'] = 5085116;
-var _NATIVE_INFO_Class_getPermittedSubclasses0_0 = Module['_NATIVE_INFO_Class_getPermittedSubclasses0_0'] = 5085148;
-var _NATIVE_INFO_Class_initClassName_0 = Module['_NATIVE_INFO_Class_initClassName_0'] = 5085180;
-var _NATIVE_INFO_Class_forName0_0 = Module['_NATIVE_INFO_Class_forName0_0'] = 5085212;
-var _NATIVE_INFO_Class_desiredAssertionStatus0_0 = Module['_NATIVE_INFO_Class_desiredAssertionStatus0_0'] = 5085244;
-var _NATIVE_INFO_Class_getDeclaredFields0_0 = Module['_NATIVE_INFO_Class_getDeclaredFields0_0'] = 5085276;
-var _NATIVE_INFO_Class_getDeclaredConstructors0_0 = Module['_NATIVE_INFO_Class_getDeclaredConstructors0_0'] = 5085308;
-var _NATIVE_INFO_Class_getDeclaredMethods0_0 = Module['_NATIVE_INFO_Class_getDeclaredMethods0_0'] = 5085340;
-var _NATIVE_INFO_Class_getDeclaredClasses0_0 = Module['_NATIVE_INFO_Class_getDeclaredClasses0_0'] = 5085372;
-var _NATIVE_INFO_Class_isPrimitive_0 = Module['_NATIVE_INFO_Class_isPrimitive_0'] = 5085404;
-var _NATIVE_INFO_Class_isInterface_0 = Module['_NATIVE_INFO_Class_isInterface_0'] = 5085436;
-var _NATIVE_INFO_Class_isAssignableFrom_0 = Module['_NATIVE_INFO_Class_isAssignableFrom_0'] = 5085468;
-var _NATIVE_INFO_Class_isInstance_0 = Module['_NATIVE_INFO_Class_isInstance_0'] = 5085500;
-var _NATIVE_INFO_Class_isArray_0 = Module['_NATIVE_INFO_Class_isArray_0'] = 5085532;
-var _NATIVE_INFO_Class_isHidden_0 = Module['_NATIVE_INFO_Class_isHidden_0'] = 5085564;
-var _NATIVE_INFO_Class_getNestHost0_0 = Module['_NATIVE_INFO_Class_getNestHost0_0'] = 5085596;
-var _NATIVE_INFO_Class_getConstantPool_0 = Module['_NATIVE_INFO_Class_getConstantPool_0'] = 5085628;
-var _NATIVE_INFO_Class_getRawAnnotations_0 = Module['_NATIVE_INFO_Class_getRawAnnotations_0'] = 5085660;
-var _NATIVE_INFO_Class_getRawTypeAnnotations_0 = Module['_NATIVE_INFO_Class_getRawTypeAnnotations_0'] = 5085692;
-var _NATIVE_INFO_Class_getInterfaces0_0 = Module['_NATIVE_INFO_Class_getInterfaces0_0'] = 5085724;
-var _NATIVE_INFO_Class_getGenericSignature0_0 = Module['_NATIVE_INFO_Class_getGenericSignature0_0'] = 5085756;
-var _NATIVE_INFO_Class_getProtectionDomain0_0 = Module['_NATIVE_INFO_Class_getProtectionDomain0_0'] = 5085788;
-var _NATIVE_INFO_ClassLoader_registerNatives_0 = Module['_NATIVE_INFO_ClassLoader_registerNatives_0'] = 5085820;
-var _NATIVE_INFO_ClassLoader_findLoadedClass0_0 = Module['_NATIVE_INFO_ClassLoader_findLoadedClass0_0'] = 5085852;
-var _NATIVE_INFO_ClassLoader_findBootstrapClass_0 = Module['_NATIVE_INFO_ClassLoader_findBootstrapClass_0'] = 5085884;
-var _NATIVE_INFO_ClassLoader_findBuiltinLib_0 = Module['_NATIVE_INFO_ClassLoader_findBuiltinLib_0'] = 5085916;
-var _NATIVE_INFO_ClassLoader_defineClass2_0 = Module['_NATIVE_INFO_ClassLoader_defineClass2_0'] = 5085948;
-var _NATIVE_INFO_ClassLoader_defineClass1_0 = Module['_NATIVE_INFO_ClassLoader_defineClass1_0'] = 5085980;
-var _NATIVE_INFO_ClassLoader_defineClass0_0 = Module['_NATIVE_INFO_ClassLoader_defineClass0_0'] = 5086012;
-var _NATIVE_INFO_Double_doubleToRawLongBits_0 = Module['_NATIVE_INFO_Double_doubleToRawLongBits_0'] = 5086044;
-var _NATIVE_INFO_Double_longBitsToDouble_0 = Module['_NATIVE_INFO_Double_longBitsToDouble_0'] = 5086076;
-var _NATIVE_INFO_Float_floatToRawIntBits_0 = Module['_NATIVE_INFO_Float_floatToRawIntBits_0'] = 5086108;
-var _NATIVE_INFO_Float_intBitsToFloat_0 = Module['_NATIVE_INFO_Float_intBitsToFloat_0'] = 5086140;
-var _NATIVE_INFO_Module_defineModule0_0 = Module['_NATIVE_INFO_Module_defineModule0_0'] = 5086172;
-var _NATIVE_INFO_Module_addReads0_0 = Module['_NATIVE_INFO_Module_addReads0_0'] = 5086204;
-var _NATIVE_INFO_Module_addExportsToAll0_0 = Module['_NATIVE_INFO_Module_addExportsToAll0_0'] = 5086236;
-var _NATIVE_INFO_Module_addExports0_0 = Module['_NATIVE_INFO_Module_addExports0_0'] = 5086268;
-var _NATIVE_INFO_NullPointerException_getExtendedNPEMessage_0 = Module['_NATIVE_INFO_NullPointerException_getExtendedNPEMessage_0'] = 5086300;
-var _NATIVE_INFO_Object_hashCode_0 = Module['_NATIVE_INFO_Object_hashCode_0'] = 5086332;
-var _NATIVE_INFO_Object_clone_0 = Module['_NATIVE_INFO_Object_clone_0'] = 5086364;
-var _NATIVE_INFO_Object_getClass_0 = Module['_NATIVE_INFO_Object_getClass_0'] = 5086396;
-var _NATIVE_INFO_Object_notifyAll_0 = Module['_NATIVE_INFO_Object_notifyAll_0'] = 5086428;
-var _NATIVE_INFO_Object_notify_0 = Module['_NATIVE_INFO_Object_notify_0'] = 5086460;
-var _NATIVE_INFO_Object_wait0_0 = Module['_NATIVE_INFO_Object_wait0_0'] = 5086492;
-var _NATIVE_INFO_ProcessEnvironment_environ_0 = Module['_NATIVE_INFO_ProcessEnvironment_environ_0'] = 5086524;
-var _NATIVE_INFO_ProcessImpl_init_0 = Module['_NATIVE_INFO_ProcessImpl_init_0'] = 5086556;
-var _NATIVE_INFO_ProcessImpl_forkAndExec_0 = Module['_NATIVE_INFO_ProcessImpl_forkAndExec_0'] = 5086588;
-var _NATIVE_INFO_ProcessHandleImpl_initNative_0 = Module['_NATIVE_INFO_ProcessHandleImpl_initNative_0'] = 5086620;
-var _NATIVE_INFO_ProcessHandleImpl_getCurrentPid0_0 = Module['_NATIVE_INFO_ProcessHandleImpl_getCurrentPid0_0'] = 5086652;
-var _NATIVE_INFO_ProcessHandleImpl_isAlive0_0 = Module['_NATIVE_INFO_ProcessHandleImpl_isAlive0_0'] = 5086684;
-var _NATIVE_INFO_ProcessHandleImpl_destroy0_0 = Module['_NATIVE_INFO_ProcessHandleImpl_destroy0_0'] = 5086716;
-var _NATIVE_INFO_ProcessHandleImpl_waitForProcessExit0_0 = Module['_NATIVE_INFO_ProcessHandleImpl_waitForProcessExit0_0'] = 5086748;
-var _NATIVE_INFO_Runtime_availableProcessors_0 = Module['_NATIVE_INFO_Runtime_availableProcessors_0'] = 5086780;
-var _NATIVE_INFO_Runtime_maxMemory_0 = Module['_NATIVE_INFO_Runtime_maxMemory_0'] = 5086812;
-var _NATIVE_INFO_Runtime_gc_0 = Module['_NATIVE_INFO_Runtime_gc_0'] = 5086844;
-var _NATIVE_INFO_Shutdown_beforeHalt_0 = Module['_NATIVE_INFO_Shutdown_beforeHalt_0'] = 5086876;
-var _NATIVE_INFO_Shutdown_halt0_0 = Module['_NATIVE_INFO_Shutdown_halt0_0'] = 5086908;
-var _NATIVE_INFO_String_intern_0 = Module['_NATIVE_INFO_String_intern_0'] = 5086940;
-var _NATIVE_INFO_StringUTF16_isBigEndian_0 = Module['_NATIVE_INFO_StringUTF16_isBigEndian_0'] = 5086972;
-var _NATIVE_INFO_System_mapLibraryName_0 = Module['_NATIVE_INFO_System_mapLibraryName_0'] = 5087004;
-var _NATIVE_INFO_System_arraycopy_0 = Module['_NATIVE_INFO_System_arraycopy_0'] = 5087036;
-var _NATIVE_INFO_System_registerNatives_0 = Module['_NATIVE_INFO_System_registerNatives_0'] = 5087068;
-var _NATIVE_INFO_System_setOut0_0 = Module['_NATIVE_INFO_System_setOut0_0'] = 5087100;
-var _NATIVE_INFO_System_setIn0_0 = Module['_NATIVE_INFO_System_setIn0_0'] = 5087132;
-var _NATIVE_INFO_System_setErr0_0 = Module['_NATIVE_INFO_System_setErr0_0'] = 5087164;
-var _NATIVE_INFO_System_identityHashCode_0 = Module['_NATIVE_INFO_System_identityHashCode_0'] = 5087196;
-var _NATIVE_INFO_System_currentTimeMillis_0 = Module['_NATIVE_INFO_System_currentTimeMillis_0'] = 5087228;
-var _NATIVE_INFO_System_nanoTime_0 = Module['_NATIVE_INFO_System_nanoTime_0'] = 5087260;
-var _NATIVE_INFO_Thread_registerNatives_0 = Module['_NATIVE_INFO_Thread_registerNatives_0'] = 5087292;
-var _NATIVE_INFO_Thread_currentThread_0 = Module['_NATIVE_INFO_Thread_currentThread_0'] = 5087324;
-var _NATIVE_INFO_Thread_setPriority0_0 = Module['_NATIVE_INFO_Thread_setPriority0_0'] = 5087356;
-var _NATIVE_INFO_Thread_holdsLock_0 = Module['_NATIVE_INFO_Thread_holdsLock_0'] = 5087388;
-var _NATIVE_INFO_Thread_start0_0 = Module['_NATIVE_INFO_Thread_start0_0'] = 5087420;
-var _NATIVE_INFO_Thread_ensureMaterializedForStackWalk_0 = Module['_NATIVE_INFO_Thread_ensureMaterializedForStackWalk_0'] = 5087452;
-var _NATIVE_INFO_Thread_getNextThreadIdOffset_0 = Module['_NATIVE_INFO_Thread_getNextThreadIdOffset_0'] = 5087484;
-var _NATIVE_INFO_Thread_currentCarrierThread_0 = Module['_NATIVE_INFO_Thread_currentCarrierThread_0'] = 5087516;
-var _NATIVE_INFO_Thread_interrupt0_0 = Module['_NATIVE_INFO_Thread_interrupt0_0'] = 5087548;
-var _NATIVE_INFO_Thread_sleepNanos0_0 = Module['_NATIVE_INFO_Thread_sleepNanos0_0'] = 5087580;
-var _NATIVE_INFO_Thread_clearInterruptEvent_0 = Module['_NATIVE_INFO_Thread_clearInterruptEvent_0'] = 5087612;
-var _NATIVE_INFO_Thread_setNativeName_0 = Module['_NATIVE_INFO_Thread_setNativeName_0'] = 5087644;
-var _NATIVE_INFO_Thread_yield0_0 = Module['_NATIVE_INFO_Thread_yield0_0'] = 5087676;
-var _NATIVE_INFO_Throwable_fillInStackTrace_0 = Module['_NATIVE_INFO_Throwable_fillInStackTrace_0'] = 5087708;
-var _NATIVE_INFO_Throwable_getStackTraceDepth_0 = Module['_NATIVE_INFO_Throwable_getStackTraceDepth_0'] = 5087740;
-var _NATIVE_INFO_Throwable_getStackTraceElement_0 = Module['_NATIVE_INFO_Throwable_getStackTraceElement_0'] = 5087772;
-var _NATIVE_INFO_StackTraceElement_initStackTraceElements_0 = Module['_NATIVE_INFO_StackTraceElement_initStackTraceElements_0'] = 5087804;
-var _NATIVE_INFO_MethodHandle_linkToVirtual_0 = Module['_NATIVE_INFO_MethodHandle_linkToVirtual_0'] = 5087836;
-var _NATIVE_INFO_MethodHandle_linkToInterface_0 = Module['_NATIVE_INFO_MethodHandle_linkToInterface_0'] = 5087868;
-var _NATIVE_INFO_MethodHandle_linkToSpecial_0 = Module['_NATIVE_INFO_MethodHandle_linkToSpecial_0'] = 5087900;
-var _NATIVE_INFO_MethodHandle_linkToStatic_0 = Module['_NATIVE_INFO_MethodHandle_linkToStatic_0'] = 5087932;
-var _NATIVE_INFO_MethodHandleNatives_registerNatives_0 = Module['_NATIVE_INFO_MethodHandleNatives_registerNatives_0'] = 5087964;
-var _NATIVE_INFO_MethodHandleNatives_getConstant_0 = Module['_NATIVE_INFO_MethodHandleNatives_getConstant_0'] = 5087996;
-var _NATIVE_INFO_MethodHandleNatives_getNamedCon_0 = Module['_NATIVE_INFO_MethodHandleNatives_getNamedCon_0'] = 5088028;
-var _NATIVE_INFO_MethodHandleNatives_resolve_0 = Module['_NATIVE_INFO_MethodHandleNatives_resolve_0'] = 5088060;
-var _NATIVE_INFO_MethodHandleNatives_getMemberVMInfo_0 = Module['_NATIVE_INFO_MethodHandleNatives_getMemberVMInfo_0'] = 5088092;
-var _NATIVE_INFO_MethodHandleNatives_init_0 = Module['_NATIVE_INFO_MethodHandleNatives_init_0'] = 5088124;
-var _NATIVE_INFO_MethodHandleNatives_objectFieldOffset_0 = Module['_NATIVE_INFO_MethodHandleNatives_objectFieldOffset_0'] = 5088156;
-var _NATIVE_INFO_MethodHandleNatives_staticFieldBase_0 = Module['_NATIVE_INFO_MethodHandleNatives_staticFieldBase_0'] = 5088188;
-var _NATIVE_INFO_MethodHandleNatives_staticFieldOffset_0 = Module['_NATIVE_INFO_MethodHandleNatives_staticFieldOffset_0'] = 5088220;
-var _NATIVE_INFO_MethodHandleNatives_getMembers_0 = Module['_NATIVE_INFO_MethodHandleNatives_getMembers_0'] = 5088252;
-var _NATIVE_INFO_MethodHandleNatives_clearCallSiteContext_0 = Module['_NATIVE_INFO_MethodHandleNatives_clearCallSiteContext_0'] = 5088284;
-var _NATIVE_INFO_Finalizer_isFinalizationEnabled_0 = Module['_NATIVE_INFO_Finalizer_isFinalizationEnabled_0'] = 5088316;
-var _NATIVE_INFO_Reference_refersTo0_0 = Module['_NATIVE_INFO_Reference_refersTo0_0'] = 5088348;
-var _NATIVE_INFO_Reference_clear0_0 = Module['_NATIVE_INFO_Reference_clear0_0'] = 5088380;
-var _NATIVE_INFO_Reference_waitForReferencePendingList_0 = Module['_NATIVE_INFO_Reference_waitForReferencePendingList_0'] = 5088412;
-var _NATIVE_INFO_Reference_getAndClearReferencePendingList_0 = Module['_NATIVE_INFO_Reference_getAndClearReferencePendingList_0'] = 5088444;
-var _NATIVE_INFO_Array_newArray_0 = Module['_NATIVE_INFO_Array_newArray_0'] = 5088476;
-var _NATIVE_INFO_Array_getLength_0 = Module['_NATIVE_INFO_Array_getLength_0'] = 5088508;
-var _NATIVE_INFO_Array_get_0 = Module['_NATIVE_INFO_Array_get_0'] = 5088540;
-var _NATIVE_INFO_Executable_getParameters0_0 = Module['_NATIVE_INFO_Executable_getParameters0_0'] = 5088572;
-var _NATIVE_INFO_Proxy_defineClass0_0 = Module['_NATIVE_INFO_Proxy_defineClass0_0'] = 5088604;
-var _NATIVE_INFO_AccessController_doPrivileged_0 = Module['_NATIVE_INFO_AccessController_doPrivileged_0'] = 5088636;
-var _NATIVE_INFO_AccessController_doPrivileged_1 = Module['_NATIVE_INFO_AccessController_doPrivileged_1'] = 5088668;
-var _NATIVE_INFO_AccessController_getStackAccessControlContext_0 = Module['_NATIVE_INFO_AccessController_getStackAccessControlContext_0'] = 5088700;
-var _NATIVE_INFO_AccessController_doPrivileged_2 = Module['_NATIVE_INFO_AccessController_doPrivileged_2'] = 5088732;
-var _NATIVE_INFO_AccessController_ensureMaterializedForStackWalk_0 = Module['_NATIVE_INFO_AccessController_ensureMaterializedForStackWalk_0'] = 5088764;
-var _NATIVE_INFO_AccessController_doPrivileged_3 = Module['_NATIVE_INFO_AccessController_doPrivileged_3'] = 5088796;
-var _NATIVE_INFO_AccessController_getProtectionDomain_0 = Module['_NATIVE_INFO_AccessController_getProtectionDomain_0'] = 5088828;
-var _NATIVE_INFO_TimeZone_getSystemTimeZoneID_0 = Module['_NATIVE_INFO_TimeZone_getSystemTimeZoneID_0'] = 5088860;
-var _NATIVE_INFO_AtomicLong_VMSupportsCS8_0 = Module['_NATIVE_INFO_AtomicLong_VMSupportsCS8_0'] = 5088892;
-var _NATIVE_INFO_Inflater_initIDs_0 = Module['_NATIVE_INFO_Inflater_initIDs_0'] = 5088924;
-var _NATIVE_INFO_Inflater_init_0 = Module['_NATIVE_INFO_Inflater_init_0'] = 5088956;
-var _NATIVE_INFO_Inflater_inflateBytesBytes_0 = Module['_NATIVE_INFO_Inflater_inflateBytesBytes_0'] = 5088988;
-var _NATIVE_INFO_Inflater_reset_0 = Module['_NATIVE_INFO_Inflater_reset_0'] = 5089020;
-var _NATIVE_INFO_Inflater_end_0 = Module['_NATIVE_INFO_Inflater_end_0'] = 5089052;
-var _NATIVE_INFO_CRC32_updateBytes0_0 = Module['_NATIVE_INFO_CRC32_updateBytes0_0'] = 5089084;
-var _NATIVE_INFO_NativeImageBuffer_getNativeMap_0 = Module['_NATIVE_INFO_NativeImageBuffer_getNativeMap_0'] = 5089116;
-var _NATIVE_INFO_BootLoader_setBootLoaderUnnamedModule0_0 = Module['_NATIVE_INFO_BootLoader_setBootLoaderUnnamedModule0_0'] = 5089148;
-var _NATIVE_INFO_BootLoader_getSystemPackageLocation_0 = Module['_NATIVE_INFO_BootLoader_getSystemPackageLocation_0'] = 5089180;
-var _NATIVE_INFO_NativeLibraries_findBuiltinLib_0 = Module['_NATIVE_INFO_NativeLibraries_findBuiltinLib_0'] = 5089212;
-var _NATIVE_INFO_NativeLibraries_load_0 = Module['_NATIVE_INFO_NativeLibraries_load_0'] = 5089244;
-var _NATIVE_INFO_CDS_isDumpingClassList0_0 = Module['_NATIVE_INFO_CDS_isDumpingClassList0_0'] = 5089276;
-var _NATIVE_INFO_CDS_isDumpingArchive0_0 = Module['_NATIVE_INFO_CDS_isDumpingArchive0_0'] = 5089308;
-var _NATIVE_INFO_CDS_isSharingEnabled0_0 = Module['_NATIVE_INFO_CDS_isSharingEnabled0_0'] = 5089340;
-var _NATIVE_INFO_CDS_getRandomSeedForDumping_0 = Module['_NATIVE_INFO_CDS_getRandomSeedForDumping_0'] = 5089372;
-var _NATIVE_INFO_CDS_getCDSConfigStatus_0 = Module['_NATIVE_INFO_CDS_getCDSConfigStatus_0'] = 5089404;
-var _NATIVE_INFO_CDS_initializeFromArchive_0 = Module['_NATIVE_INFO_CDS_initializeFromArchive_0'] = 5089436;
-var _NATIVE_INFO_ScopedMemoryAccess_registerNatives_0 = Module['_NATIVE_INFO_ScopedMemoryAccess_registerNatives_0'] = 5089468;
-var _NATIVE_INFO_Signal_findSignal0_0 = Module['_NATIVE_INFO_Signal_findSignal0_0'] = 5089500;
-var _NATIVE_INFO_Signal_handle0_0 = Module['_NATIVE_INFO_Signal_handle0_0'] = 5089532;
-var _NATIVE_INFO_Unsafe_registerNatives_0 = Module['_NATIVE_INFO_Unsafe_registerNatives_0'] = 5089564;
-var _NATIVE_INFO_Unsafe_arrayBaseOffset0_0 = Module['_NATIVE_INFO_Unsafe_arrayBaseOffset0_0'] = 5089596;
-var _NATIVE_INFO_Unsafe_shouldBeInitialized0_0 = Module['_NATIVE_INFO_Unsafe_shouldBeInitialized0_0'] = 5089628;
-var _NATIVE_INFO_Unsafe_ensureClassInitialized0_0 = Module['_NATIVE_INFO_Unsafe_ensureClassInitialized0_0'] = 5089660;
-var _NATIVE_INFO_Unsafe_objectFieldOffset0_0 = Module['_NATIVE_INFO_Unsafe_objectFieldOffset0_0'] = 5089692;
-var _NATIVE_INFO_Unsafe_objectFieldOffset1_0 = Module['_NATIVE_INFO_Unsafe_objectFieldOffset1_0'] = 5089724;
-var _NATIVE_INFO_Unsafe_staticFieldOffset0_0 = Module['_NATIVE_INFO_Unsafe_staticFieldOffset0_0'] = 5089756;
-var _NATIVE_INFO_Unsafe_staticFieldBase0_0 = Module['_NATIVE_INFO_Unsafe_staticFieldBase0_0'] = 5089788;
-var _NATIVE_INFO_Unsafe_arrayIndexScale0_0 = Module['_NATIVE_INFO_Unsafe_arrayIndexScale0_0'] = 5089820;
-var _NATIVE_INFO_Unsafe_getIntVolatile_0 = Module['_NATIVE_INFO_Unsafe_getIntVolatile_0'] = 5089852;
-var _NATIVE_INFO_Unsafe_getLongVolatile_0 = Module['_NATIVE_INFO_Unsafe_getLongVolatile_0'] = 5089884;
-var _NATIVE_INFO_Unsafe_putReferenceVolatile_0 = Module['_NATIVE_INFO_Unsafe_putReferenceVolatile_0'] = 5089916;
-var _NATIVE_INFO_Unsafe_putOrderedReference_0 = Module['_NATIVE_INFO_Unsafe_putOrderedReference_0'] = 5089948;
-var _NATIVE_INFO_Unsafe_putOrderedLong_0 = Module['_NATIVE_INFO_Unsafe_putOrderedLong_0'] = 5089980;
-var _NATIVE_INFO_Unsafe_putReference_0 = Module['_NATIVE_INFO_Unsafe_putReference_0'] = 5090012;
-var _NATIVE_INFO_Unsafe_compareAndSetInt_0 = Module['_NATIVE_INFO_Unsafe_compareAndSetInt_0'] = 5090044;
-var _NATIVE_INFO_Unsafe_compareAndSetLong_0 = Module['_NATIVE_INFO_Unsafe_compareAndSetLong_0'] = 5090076;
-var _NATIVE_INFO_Unsafe_compareAndSetReference_0 = Module['_NATIVE_INFO_Unsafe_compareAndSetReference_0'] = 5090108;
-var _NATIVE_INFO_Unsafe_compareAndExchangeReference_0 = Module['_NATIVE_INFO_Unsafe_compareAndExchangeReference_0'] = 5090140;
-var _NATIVE_INFO_Unsafe_addressSize_0 = Module['_NATIVE_INFO_Unsafe_addressSize_0'] = 5090172;
-var _NATIVE_INFO_Unsafe_allocateMemory0_0 = Module['_NATIVE_INFO_Unsafe_allocateMemory0_0'] = 5090204;
-var _NATIVE_INFO_Unsafe_allocateInstance_0 = Module['_NATIVE_INFO_Unsafe_allocateInstance_0'] = 5090236;
-var _NATIVE_INFO_Unsafe_freeMemory0_0 = Module['_NATIVE_INFO_Unsafe_freeMemory0_0'] = 5090268;
-var _NATIVE_INFO_Unsafe_putLong_1 = Module['_NATIVE_INFO_Unsafe_putLong_1'] = 5090300;
-var _NATIVE_INFO_Unsafe_putLong_2 = Module['_NATIVE_INFO_Unsafe_putLong_2'] = 5090332;
-var _NATIVE_INFO_Unsafe_putLongVolatile_1 = Module['_NATIVE_INFO_Unsafe_putLongVolatile_1'] = 5090364;
-var _NATIVE_INFO_Unsafe_park_0 = Module['_NATIVE_INFO_Unsafe_park_0'] = 5090396;
-var _NATIVE_INFO_Unsafe_unpark_0 = Module['_NATIVE_INFO_Unsafe_unpark_0'] = 5090428;
-var _NATIVE_INFO_Unsafe_putLongVolatile_2 = Module['_NATIVE_INFO_Unsafe_putLongVolatile_2'] = 5090460;
-var _NATIVE_INFO_Unsafe_putInt_0 = Module['_NATIVE_INFO_Unsafe_putInt_0'] = 5090492;
-var _NATIVE_INFO_Unsafe_putIntVolatile_0 = Module['_NATIVE_INFO_Unsafe_putIntVolatile_0'] = 5090524;
-var _NATIVE_INFO_Unsafe_putShort_1 = Module['_NATIVE_INFO_Unsafe_putShort_1'] = 5090556;
-var _NATIVE_INFO_Unsafe_putShort_2 = Module['_NATIVE_INFO_Unsafe_putShort_2'] = 5090588;
-var _NATIVE_INFO_Unsafe_putDouble_1 = Module['_NATIVE_INFO_Unsafe_putDouble_1'] = 5090620;
-var _NATIVE_INFO_Unsafe_putDouble_2 = Module['_NATIVE_INFO_Unsafe_putDouble_2'] = 5090652;
-var _NATIVE_INFO_Unsafe_getDouble_1 = Module['_NATIVE_INFO_Unsafe_getDouble_1'] = 5090684;
-var _NATIVE_INFO_Unsafe_putByte_0 = Module['_NATIVE_INFO_Unsafe_putByte_0'] = 5090716;
-var _NATIVE_INFO_Unsafe_putBoolean_0 = Module['_NATIVE_INFO_Unsafe_putBoolean_0'] = 5090748;
-var _NATIVE_INFO_Unsafe_getReference_0 = Module['_NATIVE_INFO_Unsafe_getReference_0'] = 5090780;
-var _NATIVE_INFO_Unsafe_getInt_0 = Module['_NATIVE_INFO_Unsafe_getInt_0'] = 5090812;
-var _NATIVE_INFO_Unsafe_getShort_0 = Module['_NATIVE_INFO_Unsafe_getShort_0'] = 5090844;
-var _NATIVE_INFO_Unsafe_getByte_0 = Module['_NATIVE_INFO_Unsafe_getByte_0'] = 5090876;
-var _NATIVE_INFO_Unsafe_getBoolean_0 = Module['_NATIVE_INFO_Unsafe_getBoolean_0'] = 5090908;
-var _NATIVE_INFO_Unsafe_getLong_0 = Module['_NATIVE_INFO_Unsafe_getLong_0'] = 5090940;
-var _NATIVE_INFO_Unsafe_getByte_1 = Module['_NATIVE_INFO_Unsafe_getByte_1'] = 5090972;
-var _NATIVE_INFO_Unsafe_getReferenceVolatile_0 = Module['_NATIVE_INFO_Unsafe_getReferenceVolatile_0'] = 5091004;
-var _NATIVE_INFO_Unsafe_defineClass_0 = Module['_NATIVE_INFO_Unsafe_defineClass_0'] = 5091036;
-var _NATIVE_INFO_Unsafe_storeFence_0 = Module['_NATIVE_INFO_Unsafe_storeFence_0'] = 5091068;
-var _NATIVE_INFO_Unsafe_fullFence_0 = Module['_NATIVE_INFO_Unsafe_fullFence_0'] = 5091100;
-var _NATIVE_INFO_Unsafe_copyMemory0_0 = Module['_NATIVE_INFO_Unsafe_copyMemory0_0'] = 5091132;
-var _NATIVE_INFO_Unsafe_setMemory0_0 = Module['_NATIVE_INFO_Unsafe_setMemory0_0'] = 5091164;
-var _NATIVE_INFO_VM_initialize_0 = Module['_NATIVE_INFO_VM_initialize_0'] = 5091196;
-var _NATIVE_INFO_PreviewFeatures_isPreviewEnabled_0 = Module['_NATIVE_INFO_PreviewFeatures_isPreviewEnabled_0'] = 5091228;
-var _NATIVE_INFO_Perf_registerNatives_0 = Module['_NATIVE_INFO_Perf_registerNatives_0'] = 5091260;
-var _NATIVE_INFO_Perf_createLong_0 = Module['_NATIVE_INFO_Perf_createLong_0'] = 5091292;
-var _NATIVE_INFO_ConstantPool_getUTF8At0_0 = Module['_NATIVE_INFO_ConstantPool_getUTF8At0_0'] = 5091324;
-var _NATIVE_INFO_ConstantPool_getIntAt0_0 = Module['_NATIVE_INFO_ConstantPool_getIntAt0_0'] = 5091356;
-var _NATIVE_INFO_ConstantPool_getDoubleAt0_0 = Module['_NATIVE_INFO_ConstantPool_getDoubleAt0_0'] = 5091388;
-var _NATIVE_INFO_ConstantPool_getLongAt0_0 = Module['_NATIVE_INFO_ConstantPool_getLongAt0_0'] = 5091420;
-var _NATIVE_INFO_Reflection_getCallerClass_0 = Module['_NATIVE_INFO_Reflection_getCallerClass_0'] = 5091452;
-var _NATIVE_INFO_Reflection_getClassAccessFlags_0 = Module['_NATIVE_INFO_Reflection_getClassAccessFlags_0'] = 5091484;
-var _NATIVE_INFO_Reflection_areNestMates_0 = Module['_NATIVE_INFO_Reflection_areNestMates_0'] = 5091516;
-var _NATIVE_INFO_SystemProps_Raw_platformProperties_0 = Module['_NATIVE_INFO_SystemProps_Raw_platformProperties_0'] = 5091548;
-var _NATIVE_INFO_SystemProps_Raw_vmProperties_0 = Module['_NATIVE_INFO_SystemProps_Raw_vmProperties_0'] = 5091580;
-var _NATIVE_INFO_URLClassPath_getLookupCacheURLs_0 = Module['_NATIVE_INFO_URLClassPath_getLookupCacheURLs_0'] = 5091612;
-var _NATIVE_INFO_VM_initialize_1 = Module['_NATIVE_INFO_VM_initialize_1'] = 5091644;
-var _NATIVE_INFO_VM_getNanoTimeAdjustment_0 = Module['_NATIVE_INFO_VM_getNanoTimeAdjustment_0'] = 5091676;
-var _NATIVE_INFO_IOUtil_initIDs_0 = Module['_NATIVE_INFO_IOUtil_initIDs_0'] = 5091708;
-var _NATIVE_INFO_IOUtil_iovMax_0 = Module['_NATIVE_INFO_IOUtil_iovMax_0'] = 5091740;
-var _NATIVE_INFO_IOUtil_writevMax_0 = Module['_NATIVE_INFO_IOUtil_writevMax_0'] = 5091772;
-var _NATIVE_INFO_NativeThread_init_0 = Module['_NATIVE_INFO_NativeThread_init_0'] = 5091804;
-var _NATIVE_INFO_NativeThread_current0_0 = Module['_NATIVE_INFO_NativeThread_current0_0'] = 5091836;
-var _NATIVE_INFO_UnixNativeDispatcher_init_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_init_0'] = 5091868;
-var _NATIVE_INFO_UnixNativeDispatcher_getcwd_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_getcwd_0'] = 5091900;
-var _NATIVE_INFO_UnixNativeDispatcher_stat0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_stat0_0'] = 5091932;
-var _NATIVE_INFO_UnixNativeDispatcher_lstat0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_lstat0_0'] = 5091964;
-var _NATIVE_INFO_UnixNativeDispatcher_opendir0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_opendir0_0'] = 5091996;
-var _NATIVE_INFO_UnixNativeDispatcher_readdir0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_readdir0_0'] = 5092028;
-var _NATIVE_INFO_UnixNativeDispatcher_closedir_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_closedir_0'] = 5092060;
-var _NATIVE_INFO_UnixNativeDispatcher_open0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_open0_0'] = 5092092;
-var _NATIVE_INFO_UnixNativeDispatcher_access0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_access0_0'] = 5092124;
-var _NATIVE_INFO_UnixFileDispatcherImpl_size0_0 = Module['_NATIVE_INFO_UnixFileDispatcherImpl_size0_0'] = 5092156;
-var _NATIVE_INFO_UnixFileDispatcherImpl_allocationGranularity0_0 = Module['_NATIVE_INFO_UnixFileDispatcherImpl_allocationGranularity0_0'] = 5092188;
-var _NATIVE_INFO_UnixFileDispatcherImpl_map0_0 = Module['_NATIVE_INFO_UnixFileDispatcherImpl_map0_0'] = 5092220;
-var _NATIVE_INFO_UnixFileDispatcherImpl_unmap0_0 = Module['_NATIVE_INFO_UnixFileDispatcherImpl_unmap0_0'] = 5092252;
-var _NATIVE_INFO_UnixNativeDispatcher_strerror_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_strerror_0'] = 5092284;
-var _NATIVE_INFO_FileDispatcherImpl_init0_0 = Module['_NATIVE_INFO_FileDispatcherImpl_init0_0'] = 5092316;
+var _NATIVE_INFO_Console_istty_0 = Module['_NATIVE_INFO_Console_istty_0'] = 5079832;
+var _NATIVE_INFO_Console_encoding_0 = Module['_NATIVE_INFO_Console_encoding_0'] = 5079864;
+var _NATIVE_INFO_FileDescriptor_initIDs_0 = Module['_NATIVE_INFO_FileDescriptor_initIDs_0'] = 5079896;
+var _NATIVE_INFO_FileDescriptor_set_0 = Module['_NATIVE_INFO_FileDescriptor_set_0'] = 5079928;
+var _NATIVE_INFO_FileDescriptor_getHandle_0 = Module['_NATIVE_INFO_FileDescriptor_getHandle_0'] = 5079960;
+var _NATIVE_INFO_FileDescriptor_getAppend_0 = Module['_NATIVE_INFO_FileDescriptor_getAppend_0'] = 5079992;
+var _NATIVE_INFO_FileDescriptor_close0_0 = Module['_NATIVE_INFO_FileDescriptor_close0_0'] = 5080024;
+var _NATIVE_INFO_FileInputStream_initIDs_0 = Module['_NATIVE_INFO_FileInputStream_initIDs_0'] = 5080056;
+var _NATIVE_INFO_FileInputStream_open0_0 = Module['_NATIVE_INFO_FileInputStream_open0_0'] = 5080088;
+var _NATIVE_INFO_FileInputStream_read0_0 = Module['_NATIVE_INFO_FileInputStream_read0_0'] = 5080120;
+var _NATIVE_INFO_FileInputStream_readBytes_0 = Module['_NATIVE_INFO_FileInputStream_readBytes_0'] = 5080152;
+var _NATIVE_INFO_FileInputStream_close0_0 = Module['_NATIVE_INFO_FileInputStream_close0_0'] = 5080184;
+var _NATIVE_INFO_FileInputStream_available0_0 = Module['_NATIVE_INFO_FileInputStream_available0_0'] = 5080216;
+var _NATIVE_INFO_FileOutputStream_initIDs_0 = Module['_NATIVE_INFO_FileOutputStream_initIDs_0'] = 5080248;
+var _NATIVE_INFO_FileOutputStream_writeBytes_0 = Module['_NATIVE_INFO_FileOutputStream_writeBytes_0'] = 5080280;
+var _NATIVE_INFO_FileOutputStream_close0_0 = Module['_NATIVE_INFO_FileOutputStream_close0_0'] = 5080312;
+var _NATIVE_INFO_ObjectStreamClass_initNative_0 = Module['_NATIVE_INFO_ObjectStreamClass_initNative_0'] = 5080344;
+var _NATIVE_INFO_RandomAccessFile_initIDs_0 = Module['_NATIVE_INFO_RandomAccessFile_initIDs_0'] = 5080376;
+var _NATIVE_INFO_RandomAccessFile_open0_0 = Module['_NATIVE_INFO_RandomAccessFile_open0_0'] = 5080408;
+var _NATIVE_INFO_RandomAccessFile_read0_0 = Module['_NATIVE_INFO_RandomAccessFile_read0_0'] = 5080440;
+var _NATIVE_INFO_RandomAccessFile_seek0_0 = Module['_NATIVE_INFO_RandomAccessFile_seek0_0'] = 5080472;
+var _NATIVE_INFO_RandomAccessFile_getFilePointer_0 = Module['_NATIVE_INFO_RandomAccessFile_getFilePointer_0'] = 5080504;
+var _NATIVE_INFO_RandomAccessFile_close0_0 = Module['_NATIVE_INFO_RandomAccessFile_close0_0'] = 5080536;
+var _NATIVE_INFO_RandomAccessFile_length0_0 = Module['_NATIVE_INFO_RandomAccessFile_length0_0'] = 5080568;
+var _NATIVE_INFO_RandomAccessFile_readBytes0_0 = Module['_NATIVE_INFO_RandomAccessFile_readBytes0_0'] = 5080600;
+var _NATIVE_INFO_UnixFileSystem_initIDs_0 = Module['_NATIVE_INFO_UnixFileSystem_initIDs_0'] = 5080632;
+var _NATIVE_INFO_UnixFileSystem_checkAccess0_0 = Module['_NATIVE_INFO_UnixFileSystem_checkAccess0_0'] = 5080664;
+var _NATIVE_INFO_UnixFileSystem_getBooleanAttributes0_0 = Module['_NATIVE_INFO_UnixFileSystem_getBooleanAttributes0_0'] = 5080696;
+var _NATIVE_INFO_UnixFileSystem_canonicalize0_0 = Module['_NATIVE_INFO_UnixFileSystem_canonicalize0_0'] = 5080728;
+var _NATIVE_INFO_UnixFileSystem_getLastModifiedTime_0 = Module['_NATIVE_INFO_UnixFileSystem_getLastModifiedTime_0'] = 5080760;
+var _NATIVE_INFO_Class_registerNatives_0 = Module['_NATIVE_INFO_Class_registerNatives_0'] = 5080792;
+var _NATIVE_INFO_Class_getPrimitiveClass_0 = Module['_NATIVE_INFO_Class_getPrimitiveClass_0'] = 5080824;
+var _NATIVE_INFO_Class_getEnclosingMethod0_0 = Module['_NATIVE_INFO_Class_getEnclosingMethod0_0'] = 5080856;
+var _NATIVE_INFO_Class_getDeclaringClass0_0 = Module['_NATIVE_INFO_Class_getDeclaringClass0_0'] = 5080888;
+var _NATIVE_INFO_Class_getComponentType_0 = Module['_NATIVE_INFO_Class_getComponentType_0'] = 5080920;
+var _NATIVE_INFO_Class_getModifiers_0 = Module['_NATIVE_INFO_Class_getModifiers_0'] = 5080952;
+var _NATIVE_INFO_Class_getSuperclass_0 = Module['_NATIVE_INFO_Class_getSuperclass_0'] = 5080984;
+var _NATIVE_INFO_Class_getClassLoader_0 = Module['_NATIVE_INFO_Class_getClassLoader_0'] = 5081016;
+var _NATIVE_INFO_Class_getPermittedSubclasses0_0 = Module['_NATIVE_INFO_Class_getPermittedSubclasses0_0'] = 5081048;
+var _NATIVE_INFO_Class_initClassName_0 = Module['_NATIVE_INFO_Class_initClassName_0'] = 5081080;
+var _NATIVE_INFO_Class_forName0_0 = Module['_NATIVE_INFO_Class_forName0_0'] = 5081112;
+var _NATIVE_INFO_Class_desiredAssertionStatus0_0 = Module['_NATIVE_INFO_Class_desiredAssertionStatus0_0'] = 5081144;
+var _NATIVE_INFO_Class_getDeclaredFields0_0 = Module['_NATIVE_INFO_Class_getDeclaredFields0_0'] = 5081176;
+var _NATIVE_INFO_Class_getDeclaredConstructors0_0 = Module['_NATIVE_INFO_Class_getDeclaredConstructors0_0'] = 5081208;
+var _NATIVE_INFO_Class_getDeclaredMethods0_0 = Module['_NATIVE_INFO_Class_getDeclaredMethods0_0'] = 5081240;
+var _NATIVE_INFO_Class_getDeclaredClasses0_0 = Module['_NATIVE_INFO_Class_getDeclaredClasses0_0'] = 5081272;
+var _NATIVE_INFO_Class_isPrimitive_0 = Module['_NATIVE_INFO_Class_isPrimitive_0'] = 5081304;
+var _NATIVE_INFO_Class_isInterface_0 = Module['_NATIVE_INFO_Class_isInterface_0'] = 5081336;
+var _NATIVE_INFO_Class_isAssignableFrom_0 = Module['_NATIVE_INFO_Class_isAssignableFrom_0'] = 5081368;
+var _NATIVE_INFO_Class_isInstance_0 = Module['_NATIVE_INFO_Class_isInstance_0'] = 5081400;
+var _NATIVE_INFO_Class_isArray_0 = Module['_NATIVE_INFO_Class_isArray_0'] = 5081432;
+var _NATIVE_INFO_Class_isHidden_0 = Module['_NATIVE_INFO_Class_isHidden_0'] = 5081464;
+var _NATIVE_INFO_Class_getNestHost0_0 = Module['_NATIVE_INFO_Class_getNestHost0_0'] = 5081496;
+var _NATIVE_INFO_Class_getConstantPool_0 = Module['_NATIVE_INFO_Class_getConstantPool_0'] = 5081528;
+var _NATIVE_INFO_Class_getRawAnnotations_0 = Module['_NATIVE_INFO_Class_getRawAnnotations_0'] = 5081560;
+var _NATIVE_INFO_Class_getRawTypeAnnotations_0 = Module['_NATIVE_INFO_Class_getRawTypeAnnotations_0'] = 5081592;
+var _NATIVE_INFO_Class_getInterfaces0_0 = Module['_NATIVE_INFO_Class_getInterfaces0_0'] = 5081624;
+var _NATIVE_INFO_Class_getGenericSignature0_0 = Module['_NATIVE_INFO_Class_getGenericSignature0_0'] = 5081656;
+var _NATIVE_INFO_Class_getProtectionDomain0_0 = Module['_NATIVE_INFO_Class_getProtectionDomain0_0'] = 5081688;
+var _NATIVE_INFO_ClassLoader_registerNatives_0 = Module['_NATIVE_INFO_ClassLoader_registerNatives_0'] = 5081720;
+var _NATIVE_INFO_ClassLoader_findLoadedClass0_0 = Module['_NATIVE_INFO_ClassLoader_findLoadedClass0_0'] = 5081752;
+var _NATIVE_INFO_ClassLoader_findBootstrapClass_0 = Module['_NATIVE_INFO_ClassLoader_findBootstrapClass_0'] = 5081784;
+var _NATIVE_INFO_ClassLoader_findBuiltinLib_0 = Module['_NATIVE_INFO_ClassLoader_findBuiltinLib_0'] = 5081816;
+var _NATIVE_INFO_ClassLoader_defineClass2_0 = Module['_NATIVE_INFO_ClassLoader_defineClass2_0'] = 5081848;
+var _NATIVE_INFO_ClassLoader_defineClass1_0 = Module['_NATIVE_INFO_ClassLoader_defineClass1_0'] = 5081880;
+var _NATIVE_INFO_ClassLoader_defineClass0_0 = Module['_NATIVE_INFO_ClassLoader_defineClass0_0'] = 5081912;
+var _NATIVE_INFO_Double_doubleToRawLongBits_0 = Module['_NATIVE_INFO_Double_doubleToRawLongBits_0'] = 5081944;
+var _NATIVE_INFO_Double_longBitsToDouble_0 = Module['_NATIVE_INFO_Double_longBitsToDouble_0'] = 5081976;
+var _NATIVE_INFO_Float_floatToRawIntBits_0 = Module['_NATIVE_INFO_Float_floatToRawIntBits_0'] = 5082008;
+var _NATIVE_INFO_Float_intBitsToFloat_0 = Module['_NATIVE_INFO_Float_intBitsToFloat_0'] = 5082040;
+var _NATIVE_INFO_Module_defineModule0_0 = Module['_NATIVE_INFO_Module_defineModule0_0'] = 5082072;
+var _NATIVE_INFO_Module_addReads0_0 = Module['_NATIVE_INFO_Module_addReads0_0'] = 5082104;
+var _NATIVE_INFO_Module_addExportsToAll0_0 = Module['_NATIVE_INFO_Module_addExportsToAll0_0'] = 5082136;
+var _NATIVE_INFO_Module_addExports0_0 = Module['_NATIVE_INFO_Module_addExports0_0'] = 5082168;
+var _NATIVE_INFO_NullPointerException_getExtendedNPEMessage_0 = Module['_NATIVE_INFO_NullPointerException_getExtendedNPEMessage_0'] = 5082200;
+var _NATIVE_INFO_Object_hashCode_0 = Module['_NATIVE_INFO_Object_hashCode_0'] = 5082232;
+var _NATIVE_INFO_Object_clone_0 = Module['_NATIVE_INFO_Object_clone_0'] = 5082264;
+var _NATIVE_INFO_Object_getClass_0 = Module['_NATIVE_INFO_Object_getClass_0'] = 5082296;
+var _NATIVE_INFO_Object_notifyAll_0 = Module['_NATIVE_INFO_Object_notifyAll_0'] = 5082328;
+var _NATIVE_INFO_Object_notify_0 = Module['_NATIVE_INFO_Object_notify_0'] = 5082360;
+var _NATIVE_INFO_Object_wait0_0 = Module['_NATIVE_INFO_Object_wait0_0'] = 5082392;
+var _NATIVE_INFO_ProcessEnvironment_environ_0 = Module['_NATIVE_INFO_ProcessEnvironment_environ_0'] = 5082424;
+var _NATIVE_INFO_ProcessImpl_init_0 = Module['_NATIVE_INFO_ProcessImpl_init_0'] = 5082456;
+var _NATIVE_INFO_ProcessImpl_forkAndExec_0 = Module['_NATIVE_INFO_ProcessImpl_forkAndExec_0'] = 5082488;
+var _NATIVE_INFO_ProcessHandleImpl_initNative_0 = Module['_NATIVE_INFO_ProcessHandleImpl_initNative_0'] = 5082520;
+var _NATIVE_INFO_ProcessHandleImpl_getCurrentPid0_0 = Module['_NATIVE_INFO_ProcessHandleImpl_getCurrentPid0_0'] = 5082552;
+var _NATIVE_INFO_ProcessHandleImpl_isAlive0_0 = Module['_NATIVE_INFO_ProcessHandleImpl_isAlive0_0'] = 5082584;
+var _NATIVE_INFO_ProcessHandleImpl_destroy0_0 = Module['_NATIVE_INFO_ProcessHandleImpl_destroy0_0'] = 5082616;
+var _NATIVE_INFO_ProcessHandleImpl_waitForProcessExit0_0 = Module['_NATIVE_INFO_ProcessHandleImpl_waitForProcessExit0_0'] = 5082648;
+var _NATIVE_INFO_Runtime_availableProcessors_0 = Module['_NATIVE_INFO_Runtime_availableProcessors_0'] = 5082680;
+var _NATIVE_INFO_Runtime_maxMemory_0 = Module['_NATIVE_INFO_Runtime_maxMemory_0'] = 5082712;
+var _NATIVE_INFO_Runtime_gc_0 = Module['_NATIVE_INFO_Runtime_gc_0'] = 5082744;
+var _NATIVE_INFO_Shutdown_beforeHalt_0 = Module['_NATIVE_INFO_Shutdown_beforeHalt_0'] = 5082776;
+var _NATIVE_INFO_Shutdown_halt0_0 = Module['_NATIVE_INFO_Shutdown_halt0_0'] = 5082808;
+var _NATIVE_INFO_String_intern_0 = Module['_NATIVE_INFO_String_intern_0'] = 5082840;
+var _NATIVE_INFO_StringUTF16_isBigEndian_0 = Module['_NATIVE_INFO_StringUTF16_isBigEndian_0'] = 5082872;
+var _NATIVE_INFO_System_mapLibraryName_0 = Module['_NATIVE_INFO_System_mapLibraryName_0'] = 5082904;
+var _NATIVE_INFO_System_arraycopy_0 = Module['_NATIVE_INFO_System_arraycopy_0'] = 5082936;
+var _NATIVE_INFO_System_registerNatives_0 = Module['_NATIVE_INFO_System_registerNatives_0'] = 5082968;
+var _NATIVE_INFO_System_setOut0_0 = Module['_NATIVE_INFO_System_setOut0_0'] = 5083000;
+var _NATIVE_INFO_System_setIn0_0 = Module['_NATIVE_INFO_System_setIn0_0'] = 5083032;
+var _NATIVE_INFO_System_setErr0_0 = Module['_NATIVE_INFO_System_setErr0_0'] = 5083064;
+var _NATIVE_INFO_System_identityHashCode_0 = Module['_NATIVE_INFO_System_identityHashCode_0'] = 5083096;
+var _NATIVE_INFO_System_currentTimeMillis_0 = Module['_NATIVE_INFO_System_currentTimeMillis_0'] = 5083128;
+var _NATIVE_INFO_System_nanoTime_0 = Module['_NATIVE_INFO_System_nanoTime_0'] = 5083160;
+var _NATIVE_INFO_Thread_registerNatives_0 = Module['_NATIVE_INFO_Thread_registerNatives_0'] = 5083192;
+var _NATIVE_INFO_Thread_currentThread_0 = Module['_NATIVE_INFO_Thread_currentThread_0'] = 5083224;
+var _NATIVE_INFO_Thread_getThreads_0 = Module['_NATIVE_INFO_Thread_getThreads_0'] = 5083256;
+var _NATIVE_INFO_Thread_setPriority0_0 = Module['_NATIVE_INFO_Thread_setPriority0_0'] = 5083288;
+var _NATIVE_INFO_Thread_holdsLock_0 = Module['_NATIVE_INFO_Thread_holdsLock_0'] = 5083320;
+var _NATIVE_INFO_Thread_start0_0 = Module['_NATIVE_INFO_Thread_start0_0'] = 5083352;
+var _NATIVE_INFO_Thread_ensureMaterializedForStackWalk_0 = Module['_NATIVE_INFO_Thread_ensureMaterializedForStackWalk_0'] = 5083384;
+var _NATIVE_INFO_Thread_getNextThreadIdOffset_0 = Module['_NATIVE_INFO_Thread_getNextThreadIdOffset_0'] = 5083416;
+var _NATIVE_INFO_Thread_currentCarrierThread_0 = Module['_NATIVE_INFO_Thread_currentCarrierThread_0'] = 5083448;
+var _NATIVE_INFO_Thread_interrupt0_0 = Module['_NATIVE_INFO_Thread_interrupt0_0'] = 5083480;
+var _NATIVE_INFO_Thread_sleepNanos0_0 = Module['_NATIVE_INFO_Thread_sleepNanos0_0'] = 5083512;
+var _NATIVE_INFO_Thread_clearInterruptEvent_0 = Module['_NATIVE_INFO_Thread_clearInterruptEvent_0'] = 5083544;
+var _NATIVE_INFO_Thread_setNativeName_0 = Module['_NATIVE_INFO_Thread_setNativeName_0'] = 5083576;
+var _NATIVE_INFO_Thread_yield0_0 = Module['_NATIVE_INFO_Thread_yield0_0'] = 5083608;
+var _NATIVE_INFO_Throwable_fillInStackTrace_0 = Module['_NATIVE_INFO_Throwable_fillInStackTrace_0'] = 5083640;
+var _NATIVE_INFO_Throwable_getStackTraceDepth_0 = Module['_NATIVE_INFO_Throwable_getStackTraceDepth_0'] = 5083672;
+var _NATIVE_INFO_Throwable_getStackTraceElement_0 = Module['_NATIVE_INFO_Throwable_getStackTraceElement_0'] = 5083704;
+var _NATIVE_INFO_StackTraceElement_initStackTraceElements_0 = Module['_NATIVE_INFO_StackTraceElement_initStackTraceElements_0'] = 5083736;
+var _NATIVE_INFO_MethodHandle_linkToVirtual_0 = Module['_NATIVE_INFO_MethodHandle_linkToVirtual_0'] = 5083768;
+var _NATIVE_INFO_MethodHandle_linkToInterface_0 = Module['_NATIVE_INFO_MethodHandle_linkToInterface_0'] = 5083800;
+var _NATIVE_INFO_MethodHandle_linkToSpecial_0 = Module['_NATIVE_INFO_MethodHandle_linkToSpecial_0'] = 5083832;
+var _NATIVE_INFO_MethodHandle_linkToStatic_0 = Module['_NATIVE_INFO_MethodHandle_linkToStatic_0'] = 5083864;
+var _NATIVE_INFO_MethodHandleNatives_registerNatives_0 = Module['_NATIVE_INFO_MethodHandleNatives_registerNatives_0'] = 5083896;
+var _NATIVE_INFO_MethodHandleNatives_getConstant_0 = Module['_NATIVE_INFO_MethodHandleNatives_getConstant_0'] = 5083928;
+var _NATIVE_INFO_MethodHandleNatives_getNamedCon_0 = Module['_NATIVE_INFO_MethodHandleNatives_getNamedCon_0'] = 5083960;
+var _NATIVE_INFO_MethodHandleNatives_resolve_0 = Module['_NATIVE_INFO_MethodHandleNatives_resolve_0'] = 5083992;
+var _NATIVE_INFO_MethodHandleNatives_getMemberVMInfo_0 = Module['_NATIVE_INFO_MethodHandleNatives_getMemberVMInfo_0'] = 5084024;
+var _NATIVE_INFO_MethodHandleNatives_init_0 = Module['_NATIVE_INFO_MethodHandleNatives_init_0'] = 5084056;
+var _NATIVE_INFO_MethodHandleNatives_objectFieldOffset_0 = Module['_NATIVE_INFO_MethodHandleNatives_objectFieldOffset_0'] = 5084088;
+var _NATIVE_INFO_MethodHandleNatives_staticFieldBase_0 = Module['_NATIVE_INFO_MethodHandleNatives_staticFieldBase_0'] = 5084120;
+var _NATIVE_INFO_MethodHandleNatives_staticFieldOffset_0 = Module['_NATIVE_INFO_MethodHandleNatives_staticFieldOffset_0'] = 5084152;
+var _NATIVE_INFO_MethodHandleNatives_getMembers_0 = Module['_NATIVE_INFO_MethodHandleNatives_getMembers_0'] = 5084184;
+var _NATIVE_INFO_MethodHandleNatives_clearCallSiteContext_0 = Module['_NATIVE_INFO_MethodHandleNatives_clearCallSiteContext_0'] = 5084216;
+var _NATIVE_INFO_Finalizer_isFinalizationEnabled_0 = Module['_NATIVE_INFO_Finalizer_isFinalizationEnabled_0'] = 5084248;
+var _NATIVE_INFO_Finalizer_reportComplete_0 = Module['_NATIVE_INFO_Finalizer_reportComplete_0'] = 5084280;
+var _NATIVE_INFO_Reference_hasReferencePendingList_0 = Module['_NATIVE_INFO_Reference_hasReferencePendingList_0'] = 5084312;
+var _NATIVE_INFO_PhantomReference_refersTo0_0 = Module['_NATIVE_INFO_PhantomReference_refersTo0_0'] = 5084344;
+var _NATIVE_INFO_Reference_refersTo0_0 = Module['_NATIVE_INFO_Reference_refersTo0_0'] = 5084376;
+var _NATIVE_INFO_Reference_clear0_0 = Module['_NATIVE_INFO_Reference_clear0_0'] = 5084408;
+var _NATIVE_INFO_Reference_waitForReferencePendingList_0 = Module['_NATIVE_INFO_Reference_waitForReferencePendingList_0'] = 5084440;
+var _NATIVE_INFO_Reference_getAndClearReferencePendingList_0 = Module['_NATIVE_INFO_Reference_getAndClearReferencePendingList_0'] = 5084472;
+var _NATIVE_INFO_Array_newArray_0 = Module['_NATIVE_INFO_Array_newArray_0'] = 5084504;
+var _NATIVE_INFO_Array_getLength_0 = Module['_NATIVE_INFO_Array_getLength_0'] = 5084536;
+var _NATIVE_INFO_Array_set_0 = Module['_NATIVE_INFO_Array_set_0'] = 5084568;
+var _NATIVE_INFO_Array_get_0 = Module['_NATIVE_INFO_Array_get_0'] = 5084600;
+var _NATIVE_INFO_Executable_getParameters0_0 = Module['_NATIVE_INFO_Executable_getParameters0_0'] = 5084632;
+var _NATIVE_INFO_Proxy_defineClass0_0 = Module['_NATIVE_INFO_Proxy_defineClass0_0'] = 5084664;
+var _NATIVE_INFO_AccessController_doPrivileged_0 = Module['_NATIVE_INFO_AccessController_doPrivileged_0'] = 5084696;
+var _NATIVE_INFO_AccessController_doPrivileged_1 = Module['_NATIVE_INFO_AccessController_doPrivileged_1'] = 5084728;
+var _NATIVE_INFO_AccessController_getStackAccessControlContext_0 = Module['_NATIVE_INFO_AccessController_getStackAccessControlContext_0'] = 5084760;
+var _NATIVE_INFO_AccessController_doPrivileged_2 = Module['_NATIVE_INFO_AccessController_doPrivileged_2'] = 5084792;
+var _NATIVE_INFO_AccessController_ensureMaterializedForStackWalk_0 = Module['_NATIVE_INFO_AccessController_ensureMaterializedForStackWalk_0'] = 5084824;
+var _NATIVE_INFO_AccessController_doPrivileged_3 = Module['_NATIVE_INFO_AccessController_doPrivileged_3'] = 5084856;
+var _NATIVE_INFO_AccessController_getProtectionDomain_0 = Module['_NATIVE_INFO_AccessController_getProtectionDomain_0'] = 5084888;
+var _NATIVE_INFO_TimeZone_getSystemTimeZoneID_0 = Module['_NATIVE_INFO_TimeZone_getSystemTimeZoneID_0'] = 5084920;
+var _NATIVE_INFO_AtomicLong_VMSupportsCS8_0 = Module['_NATIVE_INFO_AtomicLong_VMSupportsCS8_0'] = 5084952;
+var _NATIVE_INFO_Inflater_initIDs_0 = Module['_NATIVE_INFO_Inflater_initIDs_0'] = 5084984;
+var _NATIVE_INFO_Inflater_init_0 = Module['_NATIVE_INFO_Inflater_init_0'] = 5085016;
+var _NATIVE_INFO_Inflater_inflateBytesBytes_0 = Module['_NATIVE_INFO_Inflater_inflateBytesBytes_0'] = 5085048;
+var _NATIVE_INFO_Inflater_reset_0 = Module['_NATIVE_INFO_Inflater_reset_0'] = 5085080;
+var _NATIVE_INFO_Inflater_end_0 = Module['_NATIVE_INFO_Inflater_end_0'] = 5085112;
+var _NATIVE_INFO_CRC32_updateBytes0_0 = Module['_NATIVE_INFO_CRC32_updateBytes0_0'] = 5085144;
+var _NATIVE_INFO_NativeImageBuffer_getNativeMap_0 = Module['_NATIVE_INFO_NativeImageBuffer_getNativeMap_0'] = 5085176;
+var _NATIVE_INFO_BootLoader_setBootLoaderUnnamedModule0_0 = Module['_NATIVE_INFO_BootLoader_setBootLoaderUnnamedModule0_0'] = 5085208;
+var _NATIVE_INFO_BootLoader_getSystemPackageLocation_0 = Module['_NATIVE_INFO_BootLoader_getSystemPackageLocation_0'] = 5085240;
+var _NATIVE_INFO_NativeLibraries_findBuiltinLib_0 = Module['_NATIVE_INFO_NativeLibraries_findBuiltinLib_0'] = 5085272;
+var _NATIVE_INFO_NativeLibraries_load_0 = Module['_NATIVE_INFO_NativeLibraries_load_0'] = 5085304;
+var _NATIVE_INFO_CDS_isDumpingClassList0_0 = Module['_NATIVE_INFO_CDS_isDumpingClassList0_0'] = 5085336;
+var _NATIVE_INFO_CDS_isDumpingArchive0_0 = Module['_NATIVE_INFO_CDS_isDumpingArchive0_0'] = 5085368;
+var _NATIVE_INFO_CDS_isSharingEnabled0_0 = Module['_NATIVE_INFO_CDS_isSharingEnabled0_0'] = 5085400;
+var _NATIVE_INFO_CDS_getRandomSeedForDumping_0 = Module['_NATIVE_INFO_CDS_getRandomSeedForDumping_0'] = 5085432;
+var _NATIVE_INFO_CDS_getCDSConfigStatus_0 = Module['_NATIVE_INFO_CDS_getCDSConfigStatus_0'] = 5085464;
+var _NATIVE_INFO_CDS_initializeFromArchive_0 = Module['_NATIVE_INFO_CDS_initializeFromArchive_0'] = 5085496;
+var _NATIVE_INFO_ScopedMemoryAccess_registerNatives_0 = Module['_NATIVE_INFO_ScopedMemoryAccess_registerNatives_0'] = 5085528;
+var _NATIVE_INFO_Signal_findSignal0_0 = Module['_NATIVE_INFO_Signal_findSignal0_0'] = 5085560;
+var _NATIVE_INFO_Signal_handle0_0 = Module['_NATIVE_INFO_Signal_handle0_0'] = 5085592;
+var _NATIVE_INFO_Unsafe_registerNatives_0 = Module['_NATIVE_INFO_Unsafe_registerNatives_0'] = 5085624;
+var _NATIVE_INFO_Unsafe_arrayBaseOffset0_0 = Module['_NATIVE_INFO_Unsafe_arrayBaseOffset0_0'] = 5085656;
+var _NATIVE_INFO_Unsafe_shouldBeInitialized0_0 = Module['_NATIVE_INFO_Unsafe_shouldBeInitialized0_0'] = 5085688;
+var _NATIVE_INFO_Unsafe_ensureClassInitialized0_0 = Module['_NATIVE_INFO_Unsafe_ensureClassInitialized0_0'] = 5085720;
+var _NATIVE_INFO_Unsafe_objectFieldOffset0_0 = Module['_NATIVE_INFO_Unsafe_objectFieldOffset0_0'] = 5085752;
+var _NATIVE_INFO_Unsafe_objectFieldOffset1_0 = Module['_NATIVE_INFO_Unsafe_objectFieldOffset1_0'] = 5085784;
+var _NATIVE_INFO_Unsafe_staticFieldOffset0_0 = Module['_NATIVE_INFO_Unsafe_staticFieldOffset0_0'] = 5085816;
+var _NATIVE_INFO_Unsafe_staticFieldBase0_0 = Module['_NATIVE_INFO_Unsafe_staticFieldBase0_0'] = 5085848;
+var _NATIVE_INFO_Unsafe_arrayIndexScale0_0 = Module['_NATIVE_INFO_Unsafe_arrayIndexScale0_0'] = 5085880;
+var _NATIVE_INFO_Unsafe_getBooleanVolatile_0 = Module['_NATIVE_INFO_Unsafe_getBooleanVolatile_0'] = 5085912;
+var _NATIVE_INFO_Unsafe_putBooleanVolatile_0 = Module['_NATIVE_INFO_Unsafe_putBooleanVolatile_0'] = 5085944;
+var _NATIVE_INFO_Unsafe_getIntVolatile_0 = Module['_NATIVE_INFO_Unsafe_getIntVolatile_0'] = 5085976;
+var _NATIVE_INFO_Unsafe_getLongVolatile_0 = Module['_NATIVE_INFO_Unsafe_getLongVolatile_0'] = 5086008;
+var _NATIVE_INFO_Unsafe_putReferenceVolatile_0 = Module['_NATIVE_INFO_Unsafe_putReferenceVolatile_0'] = 5086040;
+var _NATIVE_INFO_Unsafe_putOrderedReference_0 = Module['_NATIVE_INFO_Unsafe_putOrderedReference_0'] = 5086072;
+var _NATIVE_INFO_Unsafe_putOrderedLong_0 = Module['_NATIVE_INFO_Unsafe_putOrderedLong_0'] = 5086104;
+var _NATIVE_INFO_Unsafe_putReference_0 = Module['_NATIVE_INFO_Unsafe_putReference_0'] = 5086136;
+var _NATIVE_INFO_Unsafe_compareAndSetInt_0 = Module['_NATIVE_INFO_Unsafe_compareAndSetInt_0'] = 5086168;
+var _NATIVE_INFO_Unsafe_compareAndSetLong_0 = Module['_NATIVE_INFO_Unsafe_compareAndSetLong_0'] = 5086200;
+var _NATIVE_INFO_Unsafe_compareAndSetReference_0 = Module['_NATIVE_INFO_Unsafe_compareAndSetReference_0'] = 5086232;
+var _NATIVE_INFO_Unsafe_compareAndExchangeReference_0 = Module['_NATIVE_INFO_Unsafe_compareAndExchangeReference_0'] = 5086264;
+var _NATIVE_INFO_Unsafe_addressSize_0 = Module['_NATIVE_INFO_Unsafe_addressSize_0'] = 5086296;
+var _NATIVE_INFO_Unsafe_allocateMemory0_0 = Module['_NATIVE_INFO_Unsafe_allocateMemory0_0'] = 5086328;
+var _NATIVE_INFO_Unsafe_allocateInstance_0 = Module['_NATIVE_INFO_Unsafe_allocateInstance_0'] = 5086360;
+var _NATIVE_INFO_Unsafe_freeMemory0_0 = Module['_NATIVE_INFO_Unsafe_freeMemory0_0'] = 5086392;
+var _NATIVE_INFO_Unsafe_putLong_1 = Module['_NATIVE_INFO_Unsafe_putLong_1'] = 5086424;
+var _NATIVE_INFO_Unsafe_putLong_2 = Module['_NATIVE_INFO_Unsafe_putLong_2'] = 5086456;
+var _NATIVE_INFO_Unsafe_putLongVolatile_1 = Module['_NATIVE_INFO_Unsafe_putLongVolatile_1'] = 5086488;
+var _NATIVE_INFO_Unsafe_park_0 = Module['_NATIVE_INFO_Unsafe_park_0'] = 5086520;
+var _NATIVE_INFO_Unsafe_unpark_0 = Module['_NATIVE_INFO_Unsafe_unpark_0'] = 5086552;
+var _NATIVE_INFO_Unsafe_putLongVolatile_2 = Module['_NATIVE_INFO_Unsafe_putLongVolatile_2'] = 5086584;
+var _NATIVE_INFO_Unsafe_putInt_0 = Module['_NATIVE_INFO_Unsafe_putInt_0'] = 5086616;
+var _NATIVE_INFO_Unsafe_putIntVolatile_0 = Module['_NATIVE_INFO_Unsafe_putIntVolatile_0'] = 5086648;
+var _NATIVE_INFO_Unsafe_putShort_1 = Module['_NATIVE_INFO_Unsafe_putShort_1'] = 5086680;
+var _NATIVE_INFO_Unsafe_putShort_2 = Module['_NATIVE_INFO_Unsafe_putShort_2'] = 5086712;
+var _NATIVE_INFO_Unsafe_putDouble_1 = Module['_NATIVE_INFO_Unsafe_putDouble_1'] = 5086744;
+var _NATIVE_INFO_Unsafe_putDouble_2 = Module['_NATIVE_INFO_Unsafe_putDouble_2'] = 5086776;
+var _NATIVE_INFO_Unsafe_getDouble_1 = Module['_NATIVE_INFO_Unsafe_getDouble_1'] = 5086808;
+var _NATIVE_INFO_Unsafe_putByte_0 = Module['_NATIVE_INFO_Unsafe_putByte_0'] = 5086840;
+var _NATIVE_INFO_Unsafe_putBoolean_0 = Module['_NATIVE_INFO_Unsafe_putBoolean_0'] = 5086872;
+var _NATIVE_INFO_Unsafe_getReference_0 = Module['_NATIVE_INFO_Unsafe_getReference_0'] = 5086904;
+var _NATIVE_INFO_Unsafe_getInt_0 = Module['_NATIVE_INFO_Unsafe_getInt_0'] = 5086936;
+var _NATIVE_INFO_Unsafe_getShort_0 = Module['_NATIVE_INFO_Unsafe_getShort_0'] = 5086968;
+var _NATIVE_INFO_Unsafe_getByte_0 = Module['_NATIVE_INFO_Unsafe_getByte_0'] = 5087000;
+var _NATIVE_INFO_Unsafe_getBoolean_0 = Module['_NATIVE_INFO_Unsafe_getBoolean_0'] = 5087032;
+var _NATIVE_INFO_Unsafe_getLong_0 = Module['_NATIVE_INFO_Unsafe_getLong_0'] = 5087064;
+var _NATIVE_INFO_Unsafe_getByte_1 = Module['_NATIVE_INFO_Unsafe_getByte_1'] = 5087096;
+var _NATIVE_INFO_Unsafe_getReferenceVolatile_0 = Module['_NATIVE_INFO_Unsafe_getReferenceVolatile_0'] = 5087128;
+var _NATIVE_INFO_Unsafe_defineClass_0 = Module['_NATIVE_INFO_Unsafe_defineClass_0'] = 5087160;
+var _NATIVE_INFO_Unsafe_storeFence_0 = Module['_NATIVE_INFO_Unsafe_storeFence_0'] = 5087192;
+var _NATIVE_INFO_Unsafe_fullFence_0 = Module['_NATIVE_INFO_Unsafe_fullFence_0'] = 5087224;
+var _NATIVE_INFO_Unsafe_copyMemory0_0 = Module['_NATIVE_INFO_Unsafe_copyMemory0_0'] = 5087256;
+var _NATIVE_INFO_Unsafe_setMemory0_0 = Module['_NATIVE_INFO_Unsafe_setMemory0_0'] = 5087288;
+var _NATIVE_INFO_VM_initialize_0 = Module['_NATIVE_INFO_VM_initialize_0'] = 5087320;
+var _NATIVE_INFO_PreviewFeatures_isPreviewEnabled_0 = Module['_NATIVE_INFO_PreviewFeatures_isPreviewEnabled_0'] = 5087352;
+var _NATIVE_INFO_Perf_registerNatives_0 = Module['_NATIVE_INFO_Perf_registerNatives_0'] = 5087384;
+var _NATIVE_INFO_Perf_createLong_0 = Module['_NATIVE_INFO_Perf_createLong_0'] = 5087416;
+var _NATIVE_INFO_ConstantPool_getUTF8At0_0 = Module['_NATIVE_INFO_ConstantPool_getUTF8At0_0'] = 5087448;
+var _NATIVE_INFO_ConstantPool_getIntAt0_0 = Module['_NATIVE_INFO_ConstantPool_getIntAt0_0'] = 5087480;
+var _NATIVE_INFO_ConstantPool_getDoubleAt0_0 = Module['_NATIVE_INFO_ConstantPool_getDoubleAt0_0'] = 5087512;
+var _NATIVE_INFO_ConstantPool_getFloatAt0_0 = Module['_NATIVE_INFO_ConstantPool_getFloatAt0_0'] = 5087544;
+var _NATIVE_INFO_ConstantPool_getLongAt0_0 = Module['_NATIVE_INFO_ConstantPool_getLongAt0_0'] = 5087576;
+var _NATIVE_INFO_Reflection_getCallerClass_0 = Module['_NATIVE_INFO_Reflection_getCallerClass_0'] = 5087608;
+var _NATIVE_INFO_Reflection_getClassAccessFlags_0 = Module['_NATIVE_INFO_Reflection_getClassAccessFlags_0'] = 5087640;
+var _NATIVE_INFO_Reflection_areNestMates_0 = Module['_NATIVE_INFO_Reflection_areNestMates_0'] = 5087672;
+var _NATIVE_INFO_SystemProps_Raw_platformProperties_0 = Module['_NATIVE_INFO_SystemProps_Raw_platformProperties_0'] = 5087704;
+var _NATIVE_INFO_SystemProps_Raw_vmProperties_0 = Module['_NATIVE_INFO_SystemProps_Raw_vmProperties_0'] = 5087736;
+var _NATIVE_INFO_URLClassPath_getLookupCacheURLs_0 = Module['_NATIVE_INFO_URLClassPath_getLookupCacheURLs_0'] = 5087768;
+var _NATIVE_INFO_VM_initialize_1 = Module['_NATIVE_INFO_VM_initialize_1'] = 5087800;
+var _NATIVE_INFO_VM_getNanoTimeAdjustment_0 = Module['_NATIVE_INFO_VM_getNanoTimeAdjustment_0'] = 5087832;
+var _NATIVE_INFO_IOUtil_initIDs_0 = Module['_NATIVE_INFO_IOUtil_initIDs_0'] = 5087864;
+var _NATIVE_INFO_IOUtil_iovMax_0 = Module['_NATIVE_INFO_IOUtil_iovMax_0'] = 5087896;
+var _NATIVE_INFO_IOUtil_writevMax_0 = Module['_NATIVE_INFO_IOUtil_writevMax_0'] = 5087928;
+var _NATIVE_INFO_NativeThread_init_0 = Module['_NATIVE_INFO_NativeThread_init_0'] = 5087960;
+var _NATIVE_INFO_NativeThread_current0_0 = Module['_NATIVE_INFO_NativeThread_current0_0'] = 5087992;
+var _NATIVE_INFO_UnixNativeDispatcher_init_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_init_0'] = 5088024;
+var _NATIVE_INFO_UnixNativeDispatcher_getcwd_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_getcwd_0'] = 5088056;
+var _NATIVE_INFO_UnixNativeDispatcher_stat0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_stat0_0'] = 5088088;
+var _NATIVE_INFO_UnixNativeDispatcher_lstat0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_lstat0_0'] = 5088120;
+var _NATIVE_INFO_UnixNativeDispatcher_opendir0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_opendir0_0'] = 5088152;
+var _NATIVE_INFO_UnixNativeDispatcher_readdir0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_readdir0_0'] = 5088184;
+var _NATIVE_INFO_UnixNativeDispatcher_closedir_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_closedir_0'] = 5088216;
+var _NATIVE_INFO_UnixNativeDispatcher_open0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_open0_0'] = 5088248;
+var _NATIVE_INFO_UnixNativeDispatcher_access0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_access0_0'] = 5088280;
+var _NATIVE_INFO_UnixNativeDispatcher_realpath0_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_realpath0_0'] = 5088312;
+var _NATIVE_INFO_UnixFileDispatcherImpl_size0_0 = Module['_NATIVE_INFO_UnixFileDispatcherImpl_size0_0'] = 5088344;
+var _NATIVE_INFO_UnixFileDispatcherImpl_allocationGranularity0_0 = Module['_NATIVE_INFO_UnixFileDispatcherImpl_allocationGranularity0_0'] = 5088376;
+var _NATIVE_INFO_UnixFileDispatcherImpl_map0_0 = Module['_NATIVE_INFO_UnixFileDispatcherImpl_map0_0'] = 5088408;
+var _NATIVE_INFO_UnixFileDispatcherImpl_unmap0_0 = Module['_NATIVE_INFO_UnixFileDispatcherImpl_unmap0_0'] = 5088440;
+var _NATIVE_INFO_UnixNativeDispatcher_strerror_0 = Module['_NATIVE_INFO_UnixNativeDispatcher_strerror_0'] = 5088472;
+var _NATIVE_INFO_FileDispatcherImpl_init0_0 = Module['_NATIVE_INFO_FileDispatcherImpl_init0_0'] = 5088504;
 function invoke_vi(index,a1) {
   var sp = stackSave();
   try {
@@ -3156,6 +3200,17 @@ function invoke_iiii(index,a1,a2,a3) {
   var sp = stackSave();
   try {
     return getWasmTableEntry(index)(a1,a2,a3);
+  } catch(e) {
+    stackRestore(sp);
+    if (e !== e+0) throw e;
+    _setThrew(1, 0);
+  }
+}
+
+function invoke_viiii(index,a1,a2,a3,a4) {
+  var sp = stackSave();
+  try {
+    getWasmTableEntry(index)(a1,a2,a3,a4);
   } catch(e) {
     stackRestore(sp);
     if (e !== e+0) throw e;
@@ -3224,10 +3279,6 @@ var missingLibrarySymbols = [
   'mmapAlloc',
   'HandleAllocator',
   'getNativeTypeSize',
-  'addOnInit',
-  'addOnPostCtor',
-  'addOnPreMain',
-  'addOnExit',
   'STACK_SIZE',
   'STACK_ALIGN',
   'POINTER_SIZE',
@@ -3360,6 +3411,11 @@ missingLibrarySymbols.forEach(missingLibrarySymbol)
 
 var unexportedSymbols = [
   'run',
+  'addOnPreRun',
+  'addOnInit',
+  'addOnPreMain',
+  'addOnExit',
+  'addOnPostRun',
   'out',
   'err',
   'callMain',
@@ -3396,8 +3452,6 @@ var unexportedSymbols = [
   'asyncLoad',
   'alignMemory',
   'noExitRuntime',
-  'addOnPreRun',
-  'addOnPostRun',
   'uleb128Encode',
   'sigToWasmTypes',
   'generateFuncType',
@@ -3462,7 +3516,6 @@ var unexportedSymbols = [
   'FS_mkdirTree',
   'wasmFS$JSMemoryFiles',
   'wasmFS$backends',
-  'wasmFS$JSMemoryRanges',
   'wasmfsNodeIsWindows',
   'wasmfsOPFSDirectoryHandles',
   'wasmfsOPFSFileHandles',
@@ -3492,7 +3545,7 @@ var calledRun;
 
 function callMain() {
   assert(runDependencies == 0, 'cannot call main when async dependencies remain! (listen on Module["onRuntimeInitialized"])');
-  assert(typeof onPreRuns === 'undefined' || onPreRuns.length == 0, 'cannot call main when preRun functions remain to be called');
+  assert(__ATPRERUN__.length == 0, 'cannot call main when preRun functions remain to be called');
 
   var entryFunction = _main;
 
@@ -3552,7 +3605,6 @@ function run() {
 
     readyPromiseResolve(Module);
     Module['onRuntimeInitialized']?.();
-    consumedModuleProp('onRuntimeInitialized');
 
     var noInitialRun = Module['noInitialRun'];legacyModuleProp('noInitialRun', 'noInitialRun');
     if (!noInitialRun) callMain();
@@ -3610,7 +3662,6 @@ if (Module['preInit']) {
     Module['preInit'].pop()();
   }
 }
-consumedModuleProp('preInit');
 
 run();
 
