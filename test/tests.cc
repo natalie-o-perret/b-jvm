@@ -392,6 +392,11 @@ TEST_CASE("Immediate dominators computation on cursed CFG") {
   free_classfile(desc);
 }
 
+TEST_CASE("The most specific default wins across inherited interface paths") {
+  auto result = run_test_case("test_files/interface_defaults", true, "InterfaceDefaults");
+  REQUIRE(result.stdout_ == "most specific default\n");
+}
+
 TEST_CASE("Conflicting defaults") {
   // Attempting to invokeinterface on a class which inherits multiple maximally
   // -specific implementations of a given interface method.
@@ -886,6 +891,21 @@ TEST_CASE("Deep recursion in GC") {
   REQUIRE(result.stdout_ == "Out of memory!\n");
 }
 
+TEST_CASE("Reference queues, phantom references and Cleaner") {
+  auto result = run_test_case("test_files/reference_processing", true, "ReferenceProcessing");
+  REQUIRE(result.stdout_ == "weak and phantom\nmanual\ncleaner\n");
+}
+
+TEST_CASE("Legacy finalization follows the build option") {
+#if BJVM_ENABLE_FINALIZATION
+  auto result = run_test_case("test_files/reference_processing", true, "Finalization");
+  REQUIRE(result.stdout_ == "resurrected\nfinalized once\ncloned cycle\n");
+#else
+  auto result = run_test_case("test_files/reference_processing", true, "Finalization$Disabled");
+  REQUIRE(result.stdout_ == "disabled\n");
+#endif
+}
+
 TEST_CASE("Weak references") {
   auto result = run_test_case("test_files/weak_references", true, "WeakReferences");
   REQUIRE(result.stdout_ == R"(Egg
@@ -896,6 +916,26 @@ Egg
 null
 null
 )");
+}
+
+TEST_CASE("MemberName resolution by exact signature and reference kind") {
+  auto result = run_test_case("test_files/member_resolution", true, "MemberResolution");
+  REQUIRE(result.stdout_ == "overloads\nconstructor and method\nfield access\ndescriptor mismatch\n");
+}
+
+TEST_CASE("Class file versions through Java 27") {
+  auto result = run_test_case("test_files/classfile_versions", true, "ClassFileVersions");
+  REQUIRE(result.stdout_ == "Java 27\nlegacy versions\nunsupported versions\nmalformed headers\n");
+}
+
+TEST_CASE("Signature polymorphic handles") {
+  auto result = run_test_case("test_files/signature_calls", true, "SignatureCalls");
+  REQUIRE(result.stdout_ == "exact and adapted\nreferences\nvariables\n");
+}
+
+TEST_CASE("Class loading, linkage failures and method handles") {
+  auto result = run_test_case("test_files/linkage", true, "Linkage");
+  REQUIRE(result.stdout_ == "initialisation\nloaders\nmethod handles\narrays\nbootstrap\n");
 }
 
 TEST_CASE("Bad classloaders") {

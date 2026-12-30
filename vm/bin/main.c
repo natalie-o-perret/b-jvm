@@ -14,6 +14,9 @@
 #include <tgmath.h>
 
 EMSCRIPTEN_KEEPALIVE
+int ffi_jdk_version(void) { return BJVM_JDK_VERSION; }
+
+EMSCRIPTEN_KEEPALIVE
 vm *ffi_create_vm(const char *classpath, size_t heap_size, write_bytes stdout_, write_bytes stderr_) {
   vm_options options = default_vm_options();
   options.classpath = (slice){.chars = (char *)classpath, .len = (int)strlen(classpath)};
@@ -91,7 +94,13 @@ bool check_casts(vm_thread *thread, cp_method *method, stack_value *args) {
 EMSCRIPTEN_KEEPALIVE
 rr_scheduler *ffi_create_rr_scheduler(vm *vm) {
   rr_scheduler *scheduler = malloc(sizeof(rr_scheduler));
+  if (!scheduler)
+    return nullptr;
   rr_scheduler_init(scheduler, vm);
+  if (!scheduler->_impl) {
+    free(scheduler);
+    return nullptr;
+  }
   vm->scheduler = scheduler;
   return scheduler;
 }
@@ -197,15 +206,27 @@ uintptr_t ffi_get_element_ptr(vm_thread *thread, object obj, int index) {
 EMSCRIPTEN_KEEPALIVE
 int ffi_get_array_length(object obj) { return ArrayLength(obj); }
 
-void ffi_free_rr_scheduler(rr_scheduler *scheduler) { rr_scheduler_uninit(scheduler); }
+// The JS bridge owns both allocations. Drain records while thread and
+// handle storage is still valid, then tear down the VM itself.
+EMSCRIPTEN_KEEPALIVE
+void ffi_free_vm(vm *machine) {
+  if (!machine)
+    return;
+  rr_scheduler *scheduler = machine->scheduler;
+  if (scheduler) {
+    rr_scheduler_uninit(scheduler);
+    free(scheduler);
+  }
+  free_vm(machine);
+}
 
 EMSCRIPTEN_KEEPALIVE
 call_interpreter_t *ffi_async_run(vm_thread *thread, cp_method *method, stack_value *args) {
-  call_interpreter_t *ctx = malloc(sizeof(call_interpreter_t));
-
-  if (check_casts(thread, method, args)) {
+  if (check_casts(thread, method, args))
     return nullptr;
-  }
+  call_interpreter_t *ctx = malloc(sizeof(call_interpreter_t));
+  if (!ctx)
+    return nullptr;
 
   *ctx = (call_interpreter_t){.args = {thread, method, args}};
   return ctx;
@@ -372,6 +393,8 @@ char *ffi_get_class_json(classdesc *desc) {
   }
 
   string_builder_append(&out, "]}");
+  arrfree(fields);
+  arrfree(methods);
   char *result = strdup(out.data);
   string_builder_free(&out);
   return result;

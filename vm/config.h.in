@@ -4,6 +4,7 @@
 #cmakedefine01 HAVE_GETENV
 #cmakedefine01 DTRACE_ENABLED
 #cmakedefine01 DCHECKS_ENABLED
+#cmakedefine01 BJVM_ENABLE_FINALIZATION
 #cmakedefine01 HAVE_BYTESWAP_H
 #cmakedefine01 HAVE_OSBYTEORDER_H
 

@@ -8,24 +8,38 @@
 #include <gc.h>
 #include <roundrobin_scheduler.h>
 
+// Allocation starts are 8-byte aligned. Each page of this index covers
+// 512 heap bytes. Rank within a page gives the slot in new_location, so
+// updating a reference does not require a binary search per field.
+typedef struct {
+  u64 live;
+  u64 monitors;
+  size_t first;
+} relocation_page;
+
 typedef struct gc_ctx {
   vm *vm;
 
   // Vector of pointer to things to rewrite
   object **roots;
 
-  // If lowest bit is a 1, it's a monitor_data*, otherwise it's an object.
-  void **objs;
+  relocation_page *pages;
+  size_t page_count;
+  size_t live_count;
   object *new_location;
   object *worklist; // should contain a reachable object exactly once over its lifetime
 
-  object **relocations;
-
   classdesc *Reference;
+#if BJVM_ENABLE_FINALIZATION
+  classdesc *Finalizer;
+  classdesc *PhantomReference;
+  struct native_Reference **finalizers;
+  u64 *strong;
+#endif
 } gc_ctx;
 
 int in_heap(const vm *vm, object field) {
-  return (u8 *)field >= vm->heap && (u8 *)field < vm->heap + vm->heap_capacity;
+  return (uintptr_t)field - (uintptr_t)vm->heap < vm->heap_used;
 }
 
 #define lengthof(x) (sizeof(x) / sizeof(x[0]))
@@ -86,6 +100,10 @@ static void enumerate_reflection_roots(gc_ctx *ctx, classdesc *desc) {
         PUSH_ROOT(&ent->string.interned);
       } else if (ent->kind == CP_KIND_CLASS) {
         PUSH_ROOT(&ent->class_info.vm_object);
+      } else if (ent->kind == CP_KIND_FIELD_REF) {
+        PUSH_ROOT(&ent->field.linkage_error);
+      } else if (ent->kind == CP_KIND_METHOD_REF || ent->kind == CP_KIND_INTERFACE_METHOD_REF) {
+        PUSH_ROOT(&ent->methodref.linkage_error);
       }
     }
   }
@@ -189,6 +207,12 @@ static void major_gc_enumerate_gc_roots(gc_ctx *ctx) {
   for (int classloader_i = 0; classloader_i < arrlen(vm->active_classloaders); classloader_i++) {
     classloader *cl = vm->active_classloaders[classloader_i];
     PUSH_ROOT(&cl->java_mirror);
+    it = hash_table_get_iterator(&cl->modules);
+    module *mod;
+    while (hash_table_iterator_has_next(it, &key, &key_len, (void **)&mod)) {
+      PUSH_ROOT(&mod->reflection_object);
+      hash_table_iterator_next(&it);
+    }
     it = hash_table_get_iterator(&cl->loaded);
     classdesc *desc;
     while (hash_table_iterator_has_next(it, &key, &key_len, (void **)&desc)) {
@@ -209,14 +233,6 @@ static void major_gc_enumerate_gc_roots(gc_ctx *ctx) {
   // main thread group
   PUSH_ROOT(&vm->main_thread_group);
 
-  // Modules
-  it = hash_table_get_iterator(&vm->modules);
-  module *module;
-  while (hash_table_iterator_has_next(it, &key, &key_len, (void **)&module)) {
-    PUSH_ROOT(&module->reflection_object);
-    hash_table_iterator_next(&it);
-  }
-
   // Stack and local variables on active threads
   for (int thread_i = 0; thread_i < arrlen(vm->active_threads); ++thread_i) {
     vm_thread *thr = vm->active_threads[thread_i];
@@ -233,20 +249,33 @@ static void major_gc_enumerate_gc_roots(gc_ctx *ctx) {
 
   // Scheduler roots
   if (vm->scheduler) {
-    rr_scheduler_enumerate_gc_roots(vm->scheduler, ctx->roots);
+    rr_scheduler_enumerate_gc_roots(vm->scheduler, &ctx->roots);
   }
 }
 
-static u32 *get_flags(vm *vm, object o) {
-  assert(o != nullptr);
-  return &get_mark_word(vm, &o->header_word)->data[0];
+static bool record_allocation(gc_ctx *ctx, const void *address, bool monitor) {
+  size_t offset = (uintptr_t)address - (uintptr_t)ctx->vm->heap;
+  DCHECK(offset < ctx->vm->heap_used && offset % 8 == 0);
+  relocation_page *page = &ctx->pages[offset / 512];
+  u64 bit = (u64)1 << (offset / 8 % 64);
+  if (page->live & bit)
+    return false;
+  ctx->live_count++;
+  page->live |= bit;
+  if (monitor)
+    page->monitors |= bit;
+  return true;
+}
+
+// The index doubles as the mark set. Object and monitor headers stay untouched.
+static void enqueue(gc_ctx *ctx, object obj) {
+  if (obj && in_heap(ctx->vm, obj) && record_allocation(ctx, obj, false))
+    arrput(ctx->worklist, obj);
 }
 
 static void mark_reachable(gc_ctx *ctx, object obj) {
-  arrput(ctx->objs, obj);
-  if (has_expanded_data(&obj->header_word)) {
-    arrput(ctx->objs, (void *)((uintptr_t)obj->header_word.expanded_data | 1));
-  }
+  if (has_expanded_data(&obj->header_word))
+    record_allocation(ctx, obj->header_word.expanded_data, true);
 
   // Visit all instance fields
   classdesc *desc = obj->descriptor;
@@ -255,24 +284,27 @@ static void mark_reachable(gc_ctx *ctx, object obj) {
     size_t i = 0;
     if (instanceof(desc, ctx->Reference)) {
       ++i; // skip the 'referent' field
+#if BJVM_ENABLE_FINALIZATION
+      if (desc == ctx->Finalizer) {
+        struct native_Reference *ref = (void *)obj;
+        if (ref->next)
+          enqueue(ctx, ref->referent); // Inactive, but not yet processed by the finalizer thread.
+        else if (ref->referent)
+          arrput(ctx->finalizers, ref);
+      }
+#endif
     }
 
     for (; i < refs->count; ++i) {
       object field_obj = *((object *)obj + refs->slots_unscaled[i]);
-      if (field_obj && in_heap(ctx->vm, field_obj) && !(*get_flags(ctx->vm, field_obj) & IS_REACHABLE)) {
-        *get_flags(ctx->vm, field_obj) |= IS_REACHABLE;
-        arrput(ctx->worklist, field_obj);
-      }
+      enqueue(ctx, field_obj);
     }
   } else if (desc->kind == CD_KIND_ORDINARY_ARRAY || (desc->kind == CD_KIND_PRIMITIVE_ARRAY && desc->dimensions > 1)) {
     // Visit all components
     int arr_len = ArrayLength(obj);
     for (int i = 0; i < arr_len; ++i) {
       object arr_element = ReferenceArrayLoad(obj, i);
-      if (arr_element && in_heap(ctx->vm, arr_element) && !(*get_flags(ctx->vm, arr_element) & IS_REACHABLE)) {
-        *get_flags(ctx->vm, arr_element) |= IS_REACHABLE;
-        arrput(ctx->worklist, arr_element);
-      }
+      enqueue(ctx, arr_element);
     }
   }
 }
@@ -287,119 +319,122 @@ size_t size_of_object(object obj) {
   return kArrayDataOffset + ArrayLength(obj) * sizeof_type_kind(obj->descriptor->primitive_component);
 }
 
-[[maybe_unused]] static void **binary_search_for_pointer(void *ptr, void **ptrs, size_t count) {
-  ptrdiff_t low = 0, high = (ptrdiff_t)count - 1;
-  while (low <= high) {
-    ptrdiff_t mid = (low + high) / 2;
-    if ((uintptr_t)ptrs[mid] == (uintptr_t)ptr) {
-      return &ptrs[mid];
-    }
-    if ((uintptr_t)ptrs[mid] < (uintptr_t)ptr) {
-      low = mid + 1;
-    } else {
-      high = mid - 1;
-    }
-  }
-  return nullptr;
+// A zero bit denotes an unreachable allocation. This must remain distinct
+// from a valid object forwarded to offset zero (including for weak refs).
+static object forwarded(const gc_ctx *ctx, const void *address) {
+  size_t offset = (uintptr_t)address - (uintptr_t)ctx->vm->heap;
+  if (offset >= ctx->vm->heap_used || offset % 8)
+    return nullptr;
+  const relocation_page *page = &ctx->pages[offset / 512];
+  u64 bit = (u64)1 << (offset / 8 % 64);
+  if (!(page->live & bit))
+    return nullptr;
+  return ctx->new_location[page->first + __builtin_popcountll(page->live & (bit - 1))];
 }
 
-// NOLINTNEXTLINE(misc-no-recursion)
-static void quicksort_pointers(void **ptrs, size_t count) {
-  if (count <= 1) {
-    return;
-  }
-  void *pivot = ptrs[count / 2];
-  void **left = ptrs, **right = ptrs + count - 1;
-  while (left <= right) {
-    while (*left < pivot) {
-      left++;
-    }
-    while (*right > pivot) {
-      right--;
-    }
-    if (left <= right) {
-      void *tmp = *left;
-      *left = *right;
-      *right = tmp;
-      left++;
-      right--;
-    }
-  }
-  quicksort_pointers(ptrs, right - ptrs + 1);
-  quicksort_pointers(left, ptrs + count - left);
-}
-
-// Returns false if the object could not be relocated
 static bool relocate_object(const gc_ctx *ctx, object *obj) {
   if (!*obj)
-    return true; // object was nullptr
-
-  DCHECK(((uintptr_t)obj & 1) == 0);
-
-  // Binary search for obj in ctx->roots
-  void **found = binary_search_for_pointer(*obj, ctx->objs, arrlen(ctx->objs));
-  if (found) {
-    object relocated = ctx->new_location[found - ctx->objs];
-    DCHECK(relocated);
-    DCHECK(!((uintptr_t)relocated & 1));
-    *obj = relocated;
     return true;
-  }
-
-  return false;
+  object to = forwarded(ctx, *obj);
+  if (to)
+    *obj = to;
+  return to != nullptr;
 }
 
-void relocate_instance_fields(gc_ctx *ctx) {
-  for (int i = 0; i < arrlen(ctx->objs); ++i) {
-    if ((uintptr_t)ctx->objs[i] & 1) { // monitor
-      continue;
-    }
-    object obj = ctx->new_location[i];
+static void enqueue_pending(vm *vm, struct native_Reference *ref) {
+  ref->discovered = (object)vm->reference_pending_list;
+  vm->reference_pending_list = ref;
+}
 
-    // Re-map the monitor, if any
-    if (has_expanded_data(&obj->header_word)) {
-      monitor_data *monitor = obj->header_word.expanded_data;
-      void *key = (void *)((uintptr_t)monitor | 1);
-      void **found = binary_search_for_pointer(key, ctx->objs, arrlen(ctx->objs));
-      if (!found) {
-        fprintf(stderr, "Can't find monitor %p!\n", monitor);
-        abort();
+static void drain_worklist(gc_ctx *ctx) {
+  while (arrlen(ctx->worklist)) {
+    object obj = arrpop(ctx->worklist);
+    mark_reachable(ctx, obj);
+  }
+}
+
+#if BJVM_ENABLE_FINALIZATION
+static bool was_reachable(const gc_ctx *ctx, object obj) {
+  size_t offset = (uintptr_t)obj - (uintptr_t)ctx->vm->heap;
+  u64 bits = ctx->strong ? ctx->strong[offset / 512] : ctx->pages[offset / 512].live;
+  return (bits & ((u64)1 << (offset / 8 % 64))) != 0;
+}
+
+static void retain_finalizable(gc_ctx *ctx) {
+  // Select all unreachable finalizers before tracing any of their referents,
+  // so cycles are handled together and weak references are cleared first.
+  int n = 0;
+  for (int i = 0; i < arrlen(ctx->finalizers); ++i) {
+    struct native_Reference *ref = ctx->finalizers[i];
+    if (!was_reachable(ctx, ref->referent))
+      ctx->finalizers[n++] = ref;
+  }
+  if (!n) {
+    arrfree(ctx->finalizers);
+    return;
+  }
+  arrsetlen(ctx->finalizers, n);
+  ctx->strong = malloc(ctx->page_count * sizeof(*ctx->strong));
+  CHECK(ctx->strong);
+  for (size_t i = 0; i < ctx->page_count; ++i)
+    ctx->strong[i] = ctx->pages[i].live;
+  for (int i = 0; i < n; ++i)
+    enqueue(ctx, ctx->finalizers[i]->referent);
+  drain_worklist(ctx);
+}
+#endif
+
+static void relocate_instance_fields(gc_ctx *ctx) {
+  size_t index = 0;
+  for (size_t i = 0; i < ctx->page_count; ++i) {
+    const relocation_page *page = &ctx->pages[i];
+    for (u64 bits = page->live; bits; bits &= bits - 1) {
+      object obj = ctx->new_location[index++];
+      if ((bits & -bits) & page->monitors)
+        continue;
+      if (has_expanded_data(&obj->header_word)) {
+        monitor_data *monitor = (void *)forwarded(ctx, obj->header_word.expanded_data);
+        CHECK(monitor);
+        obj->header_word.expanded_data = monitor;
       }
-      obj->header_word.expanded_data = (void *)ctx->new_location[found - ctx->objs];
-    }
 
-    if (obj->descriptor->kind == CD_KIND_ORDINARY) {
-      classdesc *desc = obj->descriptor;
-      reference_list *refs = desc->instance_references;
+      if (obj->descriptor->kind == CD_KIND_ORDINARY) {
+        classdesc *desc = obj->descriptor;
+        reference_list *refs = desc->instance_references;
 
-      bool is_ref = instanceof(desc, ctx->Reference);
-      size_t j = is_ref ? 1 : 0;
+        bool is_ref = instanceof(desc, ctx->Reference);
+        size_t j = is_ref ? 1 : 0;
 
-      for (; j < refs->count; ++j) {
-        object *field = (object *)obj + refs->slots_unscaled[j];
-        relocate_object(ctx, field);
-      }
+        for (; j < refs->count; ++j) {
+          object *field = (object *)obj + refs->slots_unscaled[j];
+          relocate_object(ctx, field);
+        }
 
-      if (is_ref) {
-        DCHECK(refs->count >= 1);
-        object *referent = (object *)obj + refs->slots_unscaled[0];
-        bool found = relocate_object(ctx, referent);
-        if (!found) {
-          // The object is no longer reachable. (TODO: these are not the semantics for FinalReference)
-          struct native_Reference *as_ref = (struct native_Reference *)obj;
-          as_ref->referent = nullptr;
-          if (!as_ref->discovered) {
-            as_ref->discovered = (object)ctx->vm->reference_pending_list;
-            ctx->vm->reference_pending_list = as_ref;
+        if (is_ref) {
+          DCHECK(refs->count >= 1);
+          object *referent = (object *)obj + refs->slots_unscaled[0];
+          bool clear = false;
+#if BJVM_ENABLE_FINALIZATION
+          // Weak/soft references see pre-finalization reachability. Phantom
+          // references and cleaners must wait until after finalization.
+          if (ctx->strong && *referent && desc != ctx->Finalizer &&
+              !(ctx->PhantomReference && instanceof(desc, ctx->PhantomReference)))
+            clear = !was_reachable(ctx, *referent);
+#endif
+          if (clear || !relocate_object(ctx, referent)) {
+            struct native_Reference *as_ref = (void *)obj;
+            as_ref->referent = nullptr;
+            if (!as_ref->discovered)
+              enqueue_pending(ctx->vm, as_ref);
           }
         }
-      }
-    } else if (obj->descriptor->kind == CD_KIND_ORDINARY_ARRAY ||
-               (obj->descriptor->kind == CD_KIND_PRIMITIVE_ARRAY && obj->descriptor->dimensions > 1)) {
-      int arr_len = ArrayLength(obj);
-      for (int j = 0; j < arr_len; ++j) {
-        object *field = (object *)ArrayData(obj) + j;
-        relocate_object(ctx, field);
+      } else if (obj->descriptor->kind == CD_KIND_ORDINARY_ARRAY ||
+                 (obj->descriptor->kind == CD_KIND_PRIMITIVE_ARRAY && obj->descriptor->dimensions > 1)) {
+        int arr_len = ArrayLength(obj);
+        for (int j = 0; j < arr_len; ++j) {
+          object *field = (object *)ArrayData(obj) + j;
+          relocate_object(ctx, field);
+        }
       }
     }
   }
@@ -415,62 +450,57 @@ void major_gc(vm *vm) {
   // TODO wait for all threads to get ready (for now we'll just call this from
   // an already-running thread)
   gc_ctx ctx = {.vm = vm, .Reference = cached_classes(vm)->reference};
+  ctx.page_count = (vm->heap_used / 512) + !!(vm->heap_used % 512);
+  ctx.pages = calloc(ctx.page_count, sizeof(*ctx.pages));
+  CHECK(ctx.pages || !ctx.page_count);
   major_gc_enumerate_gc_roots(&ctx);
 
   // Mark phase
   for (int i = 0; i < arrlen(ctx.roots); ++i) {
-    object root = *ctx.roots[i];
-    if (!in_heap(vm, root) || *get_flags(vm, root) & IS_REACHABLE) // already visited
-      continue;
-    *get_flags(vm, root) |= IS_REACHABLE;
-    arrput(ctx.worklist, root);
+    enqueue(&ctx, *ctx.roots[i]);
   }
 
-  int *bitset[1] = {nullptr};
-  while (arrlen(ctx.worklist) > 0) {
-    object obj = arrpop(ctx.worklist);
-    *get_flags(vm, obj) |= IS_REACHABLE;
-    mark_reachable(&ctx, obj);
-  }
+#if BJVM_ENABLE_FINALIZATION
+  ctx.Finalizer = hash_table_lookup(&vm->bootstrap_classloader->loaded, "java/lang/ref/Finalizer", -1);
+  ctx.PhantomReference = hash_table_lookup(&vm->bootstrap_classloader->loaded, "java/lang/ref/PhantomReference", -1);
+#endif
+  drain_worklist(&ctx);
+#if BJVM_ENABLE_FINALIZATION
+  retain_finalizable(&ctx);
+#endif
   arrfree(ctx.worklist);
-  arrfree(bitset[0]);
-
-  // Sort roots by address
-  quicksort_pointers(ctx.objs, arrlen(ctx.objs));
-  object *new_location = ctx.new_location = malloc(arrlen(ctx.objs) * sizeof(object));
+  ctx.new_location = malloc(ctx.live_count * sizeof(object));
+  CHECK(ctx.new_location || !ctx.live_count);
 
   // Create a new heap of the same size so ASAN can enjoy itself
 #if NEW_HEAP_EACH_GC
-  u8 *new_heap = aligned_alloc(4096, vm->heap_capacity), *end = new_heap + vm->heap_capacity;
+  u8 *new_heap = aligned_alloc(4096, align_up(vm->heap_capacity, 4096));
+  CHECK(new_heap);
+  u8 *end = new_heap + vm->heap_capacity;
 #else
   u8 *new_heap = vm->heap, *end = vm->heap + vm->heap_capacity;
 #endif
 
   u8 *write_ptr = new_heap;
 
-  // Copy object by object. Monitors are "objects" with a low bit of 1 to differentiate them.
-  for (size_t i = 0; i < arrlenu(ctx.objs); ++i) {
-    // Align to 8 bytes
-    write_ptr = (u8 *)align_up((uintptr_t)write_ptr, 8);
-    object obj = ctx.objs[i];
-
-#if !NEW_HEAP_EACH_GC
-    DCHECK((uintptr_t)obj >= (uintptr_t)write_ptr);
-#endif
-
-    bool is_monitor = (uintptr_t)obj & 1;
-    size_t sz = is_monitor ? sizeof(monitor_data) : size_of_object(obj);
-    sz = align_up(sz, 8);
-    obj = (void *)((uintptr_t)obj & ~1ULL); // get the actual underlying pointer
-    DCHECK(write_ptr + sz <= end);
-    if (!is_monitor) {
-      *get_flags(vm, obj) &= ~IS_REACHABLE; // clear the reachable flag
+  // Enumerate low bits first, keeping source order for in-place compaction.
+  // Never read a moved object's old header when rewriting references.
+  size_t index = 0;
+  for (size_t i = 0; i < ctx.page_count; ++i) {
+    relocation_page *page = &ctx.pages[i];
+    page->first = index;
+    for (u64 bits = page->live; bits; bits &= bits - 1) {
+      size_t offset = i * 512 + 8 * __builtin_ctzll(bits);
+      object obj = (void *)(vm->heap + offset);
+      bool monitor = (bits & -bits) & page->monitors;
+      size_t size = align_up(monitor ? sizeof(monitor_data) : size_of_object(obj), 8);
+      DCHECK(write_ptr + size <= end);
+      memmove(write_ptr, obj, size);
+      ctx.new_location[index++] = (object)write_ptr;
+      write_ptr += size;
     }
-    memmove(write_ptr, obj, sz); // not memcpy because the heap is the same; overlap is possible
-    object new_obj = (object)write_ptr;
-    new_location[i] = new_obj;
-    write_ptr += sz;
   }
+  DCHECK(index == ctx.live_count);
 
   // Go through all static and instance fields and rewrite in place
 
@@ -480,11 +510,19 @@ void major_gc(vm *vm) {
     relocate_object(&ctx, obj);
   }
   relocate_instance_fields(&ctx);
+#if BJVM_ENABLE_FINALIZATION
+  for (int i = 0; i < arrlen(ctx.finalizers); ++i) {
+    struct native_Reference *ref = (void *)forwarded(&ctx, ctx.finalizers[i]);
+    ref->next = (object)ref; // FinalReference.get requires an inactive reference.
+    enqueue_pending(vm, ref);
+  }
+  arrfree(ctx.finalizers);
+  free(ctx.strong);
+#endif
 
-  arrfree(ctx.objs);
+  free(ctx.pages);
   free(ctx.new_location);
   arrfree(ctx.roots);
-  arrfree(ctx.relocations);
 
 #if NEW_HEAP_EACH_GC
   free(vm->heap);

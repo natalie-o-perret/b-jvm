@@ -8,6 +8,26 @@ DECLARE_NATIVE("java/lang", Thread, currentThread, "()Ljava/lang/Thread;") {
   return (stack_value){.obj = (void *)thread->thread_obj};
 }
 
+DECLARE_NATIVE("java/lang", Thread, getThreads, "()[Ljava/lang/Thread;") {
+  // ThreadGroup.enumerate needs a snapshot without threads that have exited.
+  vm_thread **threads = thread->vm->active_threads;
+  int count = 0;
+  for (int i = 0; i < arrlen(threads); ++i)
+    if (threads[i]->thread_obj && threads[i]->thread_obj->eetop)
+      ++count;
+
+  object result = CreateObjectArray1D(thread, cached_classes(thread->vm)->thread, count);
+  if (!result)
+    return value_null();
+  int index = 0;
+  for (int i = 0; i < arrlen(threads); ++i) {
+    struct native_Thread *live = threads[i]->thread_obj;
+    if (live && live->eetop)
+      ReferenceArrayStore(result, index++, (object)live);
+  }
+  return (stack_value){.obj = result};
+}
+
 DECLARE_NATIVE("java/lang", Thread, setPriority0, "(I)V") { return value_null(); }
 
 DECLARE_NATIVE("java/lang", Thread, holdsLock, "(Ljava/lang/Object;)Z") {
@@ -30,7 +50,7 @@ DECLARE_NATIVE("java/lang", Thread, start0, "()V") {
 #define this_thread ((struct native_Thread *)obj->obj)
   vm_thread *wrapped_thread = create_vm_thread(thread->vm, thread, this_thread, default_thread_options());
 
-  cp_method *run = method_lookup(obj->obj->descriptor, STR("run"), STR("()V"), false, false);
+  cp_method *run = method_lookup(obj->obj->descriptor, STR("run"), STR("()V"), true, false);
   stack_value argz[1] = {{.obj = obj->obj}};
 
   this_thread->eetop = (intptr_t)wrapped_thread;

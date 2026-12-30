@@ -25,6 +25,81 @@ DECLARE_NATIVE("java/lang/reflect", Array, getLength, "(Ljava/lang/Object;)I") {
   return (stack_value){.i = ArrayLength(args[0].handle->obj)};
 }
 
+// Array.set unboxes wrappers and permits only widening primitive conversions.
+static bool store_primitive(vm_thread *thread, object array, s32 index, object boxed) {
+  if (!boxed)
+    return false;
+  const struct cached_classdescs *classes = cached_classes(thread->vm);
+  classdesc *src = boxed->descriptor;
+  type_kind dst = array->descriptor->primitive_component;
+  if (src == classes->boolean && dst == TYPE_KIND_BOOLEAN) {
+    BooleanArrayStore(array, index, LoadFieldBoolean(boxed, "value"));
+    return true;
+  }
+  if (src == classes->character && dst == TYPE_KIND_CHAR) {
+    CharArrayStore(array, index, LoadFieldChar(boxed, "value"));
+    return true;
+  }
+
+  s64 n;
+  if (src == classes->byte)
+    n = LoadFieldByte(boxed, "value");
+  else if (src == classes->short_)
+    n = (s16)__obj_load_field(boxed, STR("value"), STR("S")).i;
+  else if (src == classes->character)
+    n = LoadFieldChar(boxed, "value");
+  else if (src == classes->integer)
+    n = LoadFieldInt(boxed, "value");
+  else if (src == classes->long_)
+    n = LoadFieldLong(boxed, "value");
+  else if (src != classes->float_ && src != classes->double_)
+    return false;
+  else if (dst == TYPE_KIND_DOUBLE) {
+    double number = src == classes->float_ ? LoadFieldFloat(boxed, "value") : LoadFieldDouble(boxed, "value");
+    DoubleArrayStore(array, index, number);
+    return true;
+  } else if (dst == TYPE_KIND_FLOAT && src == classes->float_) {
+    FloatArrayStore(array, index, LoadFieldFloat(boxed, "value"));
+    return true;
+  } else
+    return false;
+
+  if (dst == TYPE_KIND_BYTE && src == classes->byte)
+    ByteArrayStore(array, index, (s8)n);
+  else if (dst == TYPE_KIND_SHORT && (src == classes->byte || src == classes->short_))
+    ShortArrayStore(array, index, (s16)n);
+  else if (dst == TYPE_KIND_INT && src != classes->long_)
+    IntArrayStore(array, index, (s32)n);
+  else if (dst == TYPE_KIND_LONG)
+    LongArrayStore(array, index, n);
+  else if (dst == TYPE_KIND_FLOAT)
+    FloatArrayStore(array, index, (float)n);
+  else if (dst == TYPE_KIND_DOUBLE)
+    DoubleArrayStore(array, index, (double)n);
+  else
+    return false;
+  return true;
+}
+
+DECLARE_NATIVE("java/lang/reflect", Array, set, "(Ljava/lang/Object;ILjava/lang/Object;)V") {
+  object array = args[0].handle->obj;
+  s32 i = args[1].i;
+  object value = args[2].handle->obj;
+  if (!array) {
+    raise_null_pointer_exception(thread);
+  } else if (array->descriptor->kind != CD_KIND_ORDINARY_ARRAY && array->descriptor->kind != CD_KIND_PRIMITIVE_ARRAY) {
+    raise_vm_exception(thread, STR("java/lang/IllegalArgumentException"), STR("Argument is not an array"));
+  } else if (i < 0 || i >= ArrayLength(array)) {
+    raise_vm_exception_no_msg(thread, STR("java/lang/ArrayIndexOutOfBoundsException"));
+  } else if (array->descriptor->kind == CD_KIND_ORDINARY_ARRAY &&
+             (!value || instanceof(value->descriptor, array->descriptor->one_fewer_dim))) {
+    ReferenceArrayStore(array, i, value);
+  } else if (array->descriptor->kind != CD_KIND_PRIMITIVE_ARRAY || !store_primitive(thread, array, i, value)) {
+    raise_vm_exception(thread, STR("java/lang/IllegalArgumentException"), STR("Array element type mismatch"));
+  }
+  return value_null();
+}
+
 DECLARE_NATIVE("java/lang/reflect", Array, get, "(Ljava/lang/Object;I)Ljava/lang/Object;") {
   DCHECK(argc == 2);
 

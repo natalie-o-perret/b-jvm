@@ -1,3 +1,4 @@
+#include "linkage.h"
 #include "objects.h"
 #include "roundrobin_scheduler.h"
 
@@ -55,6 +56,11 @@ DECLARE_NATIVE("jdk/internal/misc", Unsafe, objectFieldOffset1, "(Ljava/lang/Cla
   return (stack_value){.l = result};
 }
 
+// Renamed in newer JDKs. Keep both names for the corresponding class libraries.
+DECLARE_NATIVE("jdk/internal/misc", Unsafe, knownObjectFieldOffset0, "(Ljava/lang/Class;Ljava/lang/String;)J") {
+  return Unsafe_objectFieldOffset1_cb0(thread, obj, args, argc);
+}
+
 DECLARE_NATIVE("jdk/internal/misc", Unsafe, staticFieldOffset0, "(Ljava/lang/reflect/Field;)J") {
   DCHECK(argc == 1);
   cp_field *reflect_field = *unmirror_field(args[0].handle->obj);
@@ -80,6 +86,19 @@ DECLARE_NATIVE("jdk/internal/misc", Unsafe, arrayIndexScale0, "(Ljava/lang/Class
   default: // invalid
     return (stack_value){.i = 0};
   }
+}
+
+DECLARE_NATIVE("jdk/internal/misc", Unsafe, getBooleanVolatile, "(Ljava/lang/Object;J)Z") {
+  DCHECK(argc == 2);
+  u8 *address = (u8 *)((uintptr_t)args[0].handle->obj + args[1].l);
+  return (stack_value){.i = __atomic_load_n(address, __ATOMIC_SEQ_CST) != 0};
+}
+
+DECLARE_NATIVE("jdk/internal/misc", Unsafe, putBooleanVolatile, "(Ljava/lang/Object;JZ)V") {
+  DCHECK(argc == 3);
+  u8 *address = (u8 *)((uintptr_t)args[0].handle->obj + args[1].l);
+  __atomic_store_n(address, (u8)(args[2].i != 0), __ATOMIC_SEQ_CST);
+  return value_null();
 }
 
 DECLARE_NATIVE("jdk/internal/misc", Unsafe, getIntVolatile, "(Ljava/lang/Object;J)I") {
@@ -158,22 +177,31 @@ DECLARE_NATIVE("jdk/internal/misc", Unsafe, addressSize, "()I") { return (stack_
 
 DECLARE_NATIVE("jdk/internal/misc", Unsafe, allocateMemory0, "(J)J") {
   DCHECK(argc == 1);
-  void *l = malloc(args[0].l);
-  arrput(thread->vm->unsafe_allocations, l);
+  void *l = vm_malloc(thread->vm, args[0].l);
   return (stack_value){.l = (s64)l};
 }
 
-DECLARE_NATIVE("jdk/internal/misc", Unsafe, allocateInstance, "(Ljava/lang/Class;)Ljava/lang/Object;") {
+DECLARE_ASYNC_NATIVE("jdk/internal/misc", Unsafe, allocateInstance, "(Ljava/lang/Class;)Ljava/lang/Object;",
+                     locals(handle *instance;), invoked_methods(invoked_method(call_interpreter))) {
   DCHECK(argc == 1);
   classdesc *desc = unmirror_class(args[0].handle->obj);
   obj_header *o = AllocateObject(thread, desc, desc->instance_bytes);
-  return (stack_value){.obj = o};
+#if BJVM_ENABLE_FINALIZATION
+  if (o && desc->has_finalizer) {
+    self->instance = make_handle(thread, o);
+    cp_method *reg = finalizer_registration(thread);
+    if (reg)
+      AWAIT(call_interpreter, thread, reg, (stack_value[]){{.obj = self->instance->obj}});
+    o = self->instance->obj;
+    drop_handle(thread, self->instance);
+  }
+#endif
+  ASYNC_END((stack_value){.obj = o});
 }
 
 DECLARE_NATIVE("jdk/internal/misc", Unsafe, freeMemory0, "(J)V") {
   DCHECK(argc == 1);
-  free((void *)args[0].l);
-  remove_unsafe_allocation(thread->vm, (void *)args[0].l);
+  vm_free(thread->vm, (void *)args[0].l);
   return value_null();
 }
 
@@ -309,6 +337,19 @@ DECLARE_NATIVE("jdk/internal/misc", Unsafe, getReference, "(Ljava/lang/Object;J)
 DECLARE_NATIVE("jdk/internal/misc", Unsafe, getInt, "(Ljava/lang/Object;J)I") {
   DCHECK(argc == 2);
   return (stack_value){.i = *(int *)((uintptr_t)args[0].handle->obj + args[1].l)};
+}
+
+// The compact string helpers can access unaligned UTF-16 code units.
+DECLARE_NATIVE("jdk/internal/misc", Unsafe, getChar, "(Ljava/lang/Object;J)C") {
+  u16 ch;
+  memcpy(&ch, (void *)((uintptr_t)args[0].handle->obj + args[1].l), sizeof(ch));
+  return (stack_value){.i = ch};
+}
+
+DECLARE_NATIVE("jdk/internal/misc", Unsafe, putChar, "(Ljava/lang/Object;JC)V") {
+  u16 ch = (u16)args[2].i;
+  memcpy((void *)((uintptr_t)args[0].handle->obj + args[1].l), &ch, sizeof(ch));
+  return value_null();
 }
 
 DECLARE_NATIVE("jdk/internal/misc", Unsafe, getShort, "(Ljava/lang/Object;J)S") {

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bovine JVM · Java playground</title>
+<style>
+  :root{color-scheme:dark;font:16px/1.5 system-ui,sans-serif;background:#101315;color:#f5f4ed}
+  *{box-sizing:border-box} body{margin:0 auto;padding:clamp(16px,4vw,56px);max-width:1450px}
+  header,.bar,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  h1{font-size:clamp(1.4rem,3vw,2rem);letter-spacing:-.04em;margin:5px 0}
+  strong{color:#c7e98a;font-family:monospace;font-size:1rem}
+  button,select{font:inherit;font-weight:600;background:#242a2d;color:#eef3ed;border-radius:8px;padding:9px 16px;border:1px solid #40494d;cursor:pointer}
+  #run{background:#c7e98a;color:#142222;border-color:#c7e98a}
+  button:disabled{opacity:.5;cursor:default}
+  main{display:grid;grid-template-columns:3fr 2fr;gap:14px;margin-top:24px}
+  section{border:1px solid #354044;background:#15191c;border-radius:12px;overflow:hidden;min-width:0}
+  .bar{background:#202629;padding:14px 18px;font-size:.9rem;font-weight:600}
+  span,footer{font-weight:400;color:#b1bbbf;font-size:.88rem}
+  textarea,pre{background:transparent;color:inherit;width:100%;height:clamp(320px,57vh,720px);margin:0;padding:18px;border:0;display:block;font:15px/1.65 ui-monospace,monospace;overflow:auto;tab-size:4;resize:none}
+  textarea:focus{outline:2px solid #c7e98a;outline-offset:-3px}
+  pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#d9e7ce}
+  #status[data-state=error],#output[data-state=error]{color:#ffb1a3}
+  footer{margin-top:16px}
+  @media(max-width:850px){main{grid-template-columns:1fr}textarea{height:39vh}pre{height:24vh}}
+</style>
+<header>
+  <div><strong>Bovine JVM</strong><h1>Java playground</h1></div>
+  <nav aria-label="Editor actions"><select id="mode" aria-label="Java mode"><option value="javac">javac</option><option value="jshell">JShell</option></select><button id="reset">Reset</button><button id="stop" disabled>Stop</button><button id="run">▶ Run</button></nav>
+</header>
+<main>
+  <section>
+    <label class="bar" for="source"><b id="filename">Main.java</b> <span>Ctrl / Cmd + Enter</span></label>
+    <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off">public class Main {
+    public static void main(String[] args) {
+        for (int i = 1; i &lt;= 5; i++) {
+            System.out.println(i + " squared = " + i * i);
+        }
+    }
+}</textarea>
+  </section>
+  <section>
+    <div class="bar">Console <span id="status" role="status">Ready</span></div>
+    <pre id="output" aria-label="Compiler and program output">Press Run to start javac in your browser.</pre>
+  </section>
+</main>
+<footer>OpenJDK __JDK_VERSION__ · Experimental WebAssembly runtime · The first run downloads the Java runtime. Run only code you trust.</footer>
+<script type="module" src="./main.js"></script>
+</html>

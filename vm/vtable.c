@@ -32,12 +32,6 @@ static bool vtable_include(const cp_method *method) {
   return !method->is_ctor && !method->is_clinit && !(method->access_flags & ACCESS_STATIC) && !method->overrides;
 }
 
-static cp_method *get_unambiguous_method(itable_method_t m) {
-  return (cp_method *)(m & ~(ITABLE_METHOD_BIT_INVALID | ITABLE_METHOD_BIT_AMBIGUOUS));
-}
-
-static bool is_ambiguous(itable_method_t m) { return m & ITABLE_METHOD_BIT_AMBIGUOUS; }
-
 static itable_method_t mark_ambiguous(itable_method_t m) {
   return m | ITABLE_METHOD_BIT_INVALID | ITABLE_METHOD_BIT_AMBIGUOUS;
 }
@@ -50,142 +44,76 @@ static itable_method_t make(const cp_method *m) {
   return v;
 }
 
-static itable copy_itable(const itable *src) {
-  itable result = {0};
-  result.interface = src->interface;
-  ptrdiff_t c = arrlen(src->methods);
-  if (c) {
-    memcpy(arraddnptr(result.methods, c), src->methods, c * sizeof(itable_method_t));
-  }
-  return result;
-}
-
-// Concatenate the method name and descriptor, separated by a colon.
-static slice identify(slice *scratch, const cp_method *method) {
-  char *write = stpncpy(scratch->chars, method->name.chars, scratch->len);
-  *write++ = ':';
-  write = stpncpy(write, method->unparsed_descriptor.chars, scratch->chars + scratch->len + 1 - write);
-  scratch->len = write - scratch->chars;
-  return *scratch;
-}
-
-static void merge_itable(itable *dst, const itable *src, string_hash_table poisoned, classdesc *classdesc) {
-  INIT_STACK_STRING(scratch, 1024);
-  DCHECK(dst->interface == src->interface);
-  DCHECK(arrlen(dst->methods) == arrlen(src->methods));
-  for (int i = 0; i < arrlen(src->methods); ++i) {
-    itable_method_t d = dst->methods[i], s = src->methods[i], result;
-    DCHECK(s != 0, "i-table method must not be null");
-    DCHECK(d != 0, "i-table method must not be null");
-
-    [[maybe_unused]]
-    bool d_abs = get_unambiguous_method(d)->access_flags & ACCESS_ABSTRACT,
-         c_abs = get_unambiguous_method(s)->access_flags & ACCESS_ABSTRACT;
-    if (d_abs || d == s) {
-      result = s; // c is concrete, or both are abstract so choose one
-    } else {
-      result = d; // d is concrete
-    }
-
-    // Now check if the method is ambiguous
-    cp_method *d_method = get_unambiguous_method(d);
-    slice identifier = identify(&scratch, d_method);
-    if (hash_table_lookup(&poisoned, identifier.chars, identifier.len)) {
-      result = mark_ambiguous(result);
-    }
-
-    // Then check to see if the class or a superclass has a matching method
-    // which overrides the method in question.
-    cp_method *maybe_overrides = method_lookup(classdesc, d_method->name, d_method->unparsed_descriptor, true, false);
-    if (method_overrides(maybe_overrides, d_method)) {
-      result = make(maybe_overrides); // unambiguous of course
-    }
-    dst->methods[i] = result;
-  }
-}
-
 static bool itable_include(const cp_method *method) {
   return !method->is_ctor && !method->is_clinit && !(method->access_flags & ACCESS_STATIC);
 }
 
+// JVMS 5.4.6: a class implementation takes precedence. Otherwise choose the
+// sole concrete maximally specific interface method. An abstract redeclaration
+// in a subinterface also suppresses its parent's default.
+static itable_method_t select_interface_method(classdesc *cd, cp_method *declaration) {
+  if (declaration->access_flags & ACCESS_PRIVATE)
+    return make(declaration);
+  slice name = declaration->name;
+  slice descriptor = declaration->unparsed_descriptor;
+  cp_method *impl = method_lookup(cd, name, descriptor, true, false);
+  if (impl && !(impl->access_flags & ACCESS_STATIC) && method_overrides(impl, declaration))
+    return make(impl);
+
+  cp_method *selected = nullptr;
+  for (int i = 0; i < arrlen(cd->itables.interfaces); ++i) {
+    classdesc *owner = cd->itables.interfaces[i];
+    cp_method *candidate = method_lookup(owner, name, descriptor, false, false);
+    if (!candidate || candidate->access_flags & (ACCESS_STATIC | ACCESS_PRIVATE | ACCESS_ABSTRACT))
+      continue;
+
+    bool overridden = false;
+    for (int j = 0; j < arrlen(cd->itables.interfaces); ++j) {
+      classdesc *sub = cd->itables.interfaces[j];
+      if (sub == owner || !instanceof(sub, owner))
+        continue;
+      cp_method *replacement = method_lookup(sub, name, descriptor, false, false);
+      if (replacement && !(replacement->access_flags & (ACCESS_STATIC | ACCESS_PRIVATE))) {
+        overridden = true;
+        break;
+      }
+    }
+    if (overridden)
+      continue;
+    if (selected)
+      return mark_ambiguous(make(selected));
+    selected = candidate;
+  }
+  return selected ? make(selected) : make(declaration) | ITABLE_METHOD_BIT_INVALID;
+}
+
 static void setup_itables(classdesc *super, classdesc *cd) {
-  itables *itables = &cd->itables;
-  DCHECK(!itables->interfaces, "i-tables already set up");
+  itables *tables = &cd->itables;
+  DCHECK(!tables->interfaces, "i-tables already set up");
 
-  // Scan superinterface itables for conflicting methods, i.e., methods which
-  // have the same name and descriptor.
-  INIT_STACK_STRING(scratch, 1024);
-  // Map methodname:descriptor to a pointer to the existing method
-  string_hash_table discovered = make_hash_table(nullptr, 0.75, 16);
-  // Map methodname:descriptor to 1 if that method name is ambiguous among
-  // the superinterfaces.
-  string_hash_table ambiguous = make_hash_table(nullptr, 0.75, 16);
-
-  for (int iface_i = 0; iface_i <= cd->interfaces_count; ++iface_i) {
-    classdesc *iface;
-    if (iface_i < cd->interfaces_count)
-      iface = cd->interfaces[iface_i]->classdesc;
-    else
-      iface = super;
-    DCHECK(iface, "Superclass or -interface not resolved");
-    for (int itable_i = 0; itable_i < arrlen(iface->itables.interfaces); ++itable_i) {
-      itable *super_itable = iface->itables.entries + itable_i;
-      for (int method_i = 0; method_i < arrlen(super_itable->methods); ++method_i) {
-        itable_method_t ref = super_itable->methods[method_i];
-        cp_method *underlying = get_unambiguous_method(ref);
-        // Skip methods which are defined in a class, since those take
-        // priority over superinterfaces
-        if (!(underlying->my_class->access_flags & ACCESS_INTERFACE))
-          continue;
-        slice ident = identify(&scratch, underlying);
-        void *existing = hash_table_lookup(&discovered, ident.chars, ident.len);
-        if ((existing && existing != underlying) || is_ambiguous(ref)) {
-          // Ambiguity across superinterfaces :o
-          (void)hash_table_insert(&ambiguous, ident.chars, ident.len, (void *)1);
-        } else if (existing == nullptr) {
-          (void)hash_table_insert(&discovered, ident.chars, ident.len, underlying);
-        }
-      }
+  // Gather the transitive closure first. A more specific interface may arrive
+  // through a different parent or through the superclass, in either order.
+  for (int i = 0; i <= cd->interfaces_count; ++i) {
+    classdesc *parent = i < cd->interfaces_count ? cd->interfaces[i]->classdesc : super;
+    for (int j = 0; j < arrlen(parent->itables.interfaces); ++j) {
+      classdesc *iface = parent->itables.interfaces[j];
+      if (!instanceof(cd, iface))
+        arrput(tables->interfaces, iface);
     }
   }
 
-  free_hash_table(discovered);
-
-  // Now merge the itables of the superinterfaces. Whenever we encounter a
-  // poisoned method in an itable, replace that entry with nullptr, unless
-  // a definition of that method is found in a superclass or in the current
-  // class, in which case we can happily use that definition per the resolution
-  // rules, which prioritise superclasses.
-  for (int iface_i = 0; iface_i <= cd->interfaces_count; ++iface_i) {
-    classdesc *iface;
-    iface = iface_i < cd->interfaces_count ? cd->interfaces[iface_i]->classdesc : super;
-    DCHECK(iface, "Superclass or -interface not resolved");
-    for (int itable_i = 0; itable_i < arrlen(iface->itables.interfaces); ++itable_i) {
-      // Look if we already implement this interface, and if so, merge with
-      // what we have.
-      const itable *super_itable = iface->itables.entries + itable_i;
-      itable *merge_with;
-      for (int k = 0; k < arrlen(itables->interfaces); ++k) {
-        if (itables->interfaces[k] == super_itable->interface) {
-          merge_with = itables->entries + k;
-          DCHECK(merge_with->interface == super_itable->interface);
-          goto merge;
-        }
+  for (int i = 0; i < arrlen(tables->interfaces); ++i) {
+    classdesc *iface = tables->interfaces[i];
+    itable table = {iface};
+    for (int j = 0; j < iface->methods_count; ++j) {
+      cp_method *declaration = iface->methods + j;
+      if (itable_include(declaration)) {
+        DCHECK(declaration->itable_index == arrlenu(table.methods));
+        arrput(table.methods, select_interface_method(cd, declaration));
       }
-
-      // New interface for this class, push a copy of it
-      arrput(itables->interfaces, super_itable->interface);
-      merge_with = arraddnptr(itables->entries, 1);
-      *merge_with = copy_itable(super_itable);
-
-    merge:
-      merge_itable(merge_with, super_itable, ambiguous, cd);
     }
+    arrput(tables->entries, table);
   }
-
-  // make sure the lookup vector and the result vector have the same length
-  DCHECK(arrlen(itables->interfaces) == arrlen(itables->entries));
-  free_hash_table(ambiguous);
 }
 
 // TODO consider optimizing final methods out of the tables?

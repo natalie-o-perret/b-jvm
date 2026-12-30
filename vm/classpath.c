@@ -25,14 +25,17 @@ struct loaded_bytes {
 
 // Read the entirety of the file using the C filesystem API.
 static struct loaded_bytes read_file(FILE *f) {
-  fseek(f, 0, SEEK_END);
-  size_t length = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  char *data = malloc(length);
-  CHECK(data);
-  length = fread(data, 1, length, f);
-
-  DCHECK(length <= UINT32_MAX);
+  if (fseek(f, 0, SEEK_END) != 0)
+    return (struct loaded_bytes){0};
+  long size = ftell(f);
+  if (size < 0 || (u64)size > UINT32_MAX || fseek(f, 0, SEEK_SET) != 0)
+    return (struct loaded_bytes){0};
+  size_t length = (size_t)size;
+  char *data = malloc(length ? length : 1);
+  if (!data || fread(data, 1, length, f) != length) {
+    free(data);
+    return (struct loaded_bytes){0};
+  }
   return (struct loaded_bytes){.bytes = data, .length = (u32)length, .needs_free = true};
 }
 
@@ -43,7 +46,10 @@ static char *map_jar(const char *filename, mapped_jar *jar) {
   if (fd == -1)
     goto missing;
   struct stat sb;
-  fstat(fd, &sb);
+  if (fstat(fd, &sb) || sb.st_size < 0 || (u64)sb.st_size > UINT32_MAX) {
+    close(fd);
+    return strdup("Failed to determine JAR size");
+  }
   jar->size_bytes = sb.st_size;
   // Attempt to mmap the file so that we don't read the whole thing for no reason
   const char *file = mmap(NULL, jar->size_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -64,6 +70,10 @@ static char *map_jar(const char *filename, mapped_jar *jar) {
     goto missing;
   // Read all into memory
   struct loaded_bytes lb = read_file(f);
+  if (!lb.bytes) {
+    fclose(f);
+    return strdup("Failed to read JAR");
+  }
   jar->data = lb.bytes;
   jar->size_bytes = lb.length;
   jar->is_mmap = false;
@@ -118,13 +128,17 @@ char *parse_central_directory(mapped_jar *jar, u64 cd_offset, u32 expected) {
   struct central_directory_record cdr = {0};
   char error[256];
   for (u32 i = 0; i < expected; i++) {
-    if (cd_offset + sizeof(cdr) > jar->size_bytes) {
+    if (cd_offset + CDR_SIZE_BYTES > jar->size_bytes) {
       snprintf(error, sizeof(error), "cdr %d out of bounds", i);
       return strdup(error);
     }
     memcpy(&cdr, jar->data + cd_offset, CDR_SIZE_BYTES);
     if (cdr.header != CDR_HEADER)
       return strdup("missing cdr header bytes");
+    if (cd_offset + CDR_SIZE_BYTES + cdr.filename_len + cdr.extra_len + cdr.comment_len > jar->size_bytes)
+      return strdup("Truncated JAR directory entry");
+    if (cdr.compression == 0 && cdr.compressed_size != cdr.uncompressed_size)
+      return strdup("Inconsistent size of stored JAR entry");
     slice filename = {.chars = jar->data + cd_offset + CDR_SIZE_BYTES, .len = cdr.filename_len};
     u32 header_offset;
     memcpy(&header_offset, cdr.local_header_offset, sizeof(header_offset));
@@ -222,7 +236,6 @@ static char *add_classpath_jar(classpath *cp, slice entry) {
   free(filename);
 
   if (error) {
-    printf("JAR loading error: %s\n", error);
     free_jar(jar);
     return error;
   }
@@ -246,10 +259,11 @@ static char *add_classpath_entry(classpath *cp, slice entry) {
 char *init_classpath(classpath *cp, slice path) {
   cp->entries = nullptr;
   cp->as_colon_separated = make_heap_str_from(path);
-  int start = 0;
+  u32 start = 0;
   for (u32 i = 0; i <= path.len; i++) { // iterate over colon separated entries
     if (i == path.len || path.chars[i] == ':') {
       slice entry = subslice_to(path, start, i);
+      start = i + 1;
       if (entry.len == 0) // empty entry, ignore (e.g. ::)
         continue;
       char *err = add_classpath_entry(cp, entry);
@@ -257,7 +271,6 @@ char *init_classpath(classpath *cp, slice path) {
         free_classpath(cp); // free everything and return the heap-allocated error
         return err;
       }
-      start = i + 1;
     }
   }
   return nullptr;
@@ -296,33 +309,33 @@ enum jar_lookup_result jar_lookup(mapped_jar *jar, slice filename, u8 **bytes, s
     }
 
     char *data = jar_entry->header + offset;
+    u32 size = jar_entry->claimed_uncompressed_size;
+    // Keep ownership local until the whole entry has been verified, including
+    // empty deflate streams, which still require a non-empty output buffer.
+    u8 *output = malloc(size ? size : 1);
+    if (!output)
+      return CORRUPT;
     if (!jar_entry->is_compressed) {
-      *bytes = malloc(*len = jar_entry->claimed_uncompressed_size);
-      memcpy(*bytes, data, jar_entry->claimed_uncompressed_size);
-      return FOUND;
-    }
-
-    // Call into zlib
-    *bytes = malloc(jar_entry->claimed_uncompressed_size);
-
-    z_stream stream = {0};
-    stream.next_in = (unsigned char *)jar_entry->header + offset;
-    stream.avail_in = jar_entry->compressed_size;
-    stream.next_out = *bytes;
-    stream.avail_out = jar_entry->claimed_uncompressed_size;
-
-    if (inflateInit2(&stream, -MAX_WBITS) != Z_OK) {
-      return CORRUPT;
-    }
-
-    int result = inflate(&stream, Z_FINISH);
-    if (result != Z_STREAM_END) {
+      memcpy(output, data, size);
+    } else {
+      z_stream stream = {0};
+      stream.next_in = (unsigned char *)data;
+      stream.avail_in = jar_entry->compressed_size;
+      stream.next_out = output;
+      stream.avail_out = size ? size : 1;
+      if (inflateInit2(&stream, -MAX_WBITS) != Z_OK) {
+        free(output);
+        return CORRUPT;
+      }
+      int result = inflate(&stream, Z_FINISH);
       inflateEnd(&stream);
-      return CORRUPT;
+      if (result != Z_STREAM_END || stream.total_out != size) {
+        free(output);
+        return CORRUPT;
+      }
     }
-
-    *len = stream.total_out;
-    inflateEnd(&stream);
+    *bytes = output;
+    *len = size;
     return FOUND;
   }
   return NOT_FOUND;
@@ -338,7 +351,9 @@ static heap_string concat_path(heap_string name, slice filename) {
 }
 
 static bool bad_filename(const slice filename) {
-  for (u32 i = 0; i < filename.len - 1; ++i) {
+  if (!filename.len)
+    return true;
+  for (u32 i = 0; i + 1 < filename.len; ++i) {
     if (filename.chars[i] == '.' && filename.chars[i + 1] == '.') {
       return true;
     }
@@ -371,6 +386,8 @@ int lookup_classpath(classpath *cp, const slice filename, u8 **bytes, size_t *le
       continue;
     lb = read_file(f);
     fclose(f);
+    if (!lb.bytes)
+      return -1;
     *bytes = (u8 *)lb.bytes;
     *len = lb.length;
     return 0;

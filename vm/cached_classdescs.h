@@ -36,10 +36,16 @@ extern "C" {
   X(file_not_found_exception, "java/io/FileNotFoundException")                                                         \
   X(io_exception, "java/io/IOException")                                                                               \
   X(interrupted_exception, "java/lang/InterruptedException")                                                           \
+  X(unsupported_class_version_error, "java/lang/UnsupportedClassVersionError")                                         \
   X(class_format_error, "java/lang/ClassFormatError")                                                                  \
   X(clone_not_supported_exception, "java/lang/CloneNotSupportedException")                                             \
   X(illegal_monitor_state_exception, "java/lang/IllegalMonitorStateException")                                         \
   X(internal_error, "java/lang/InternalError")                                                                         \
+  X(wrong_method_type_exception, "java/lang/invoke/WrongMethodTypeException")                                          \
+  X(bootstrap_method_error, "java/lang/BootstrapMethodError")                                                          \
+  X(no_class_def_found_error, "java/lang/NoClassDefFoundError")                                                        \
+  X(no_such_method_error, "java/lang/NoSuchMethodError")                                                               \
+  X(no_such_field_error, "java/lang/NoSuchFieldError")                                                                 \
   X(verify_error, "java/lang/VerifyError")                                                                             \
   X(illegal_state_exception, "java/lang/IllegalStateException")                                                        \
   X(unix_exception, "sun/nio/fs/UnixException")

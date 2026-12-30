@@ -33,12 +33,9 @@ template <typename T> constexpr T bswap_generic(T x) {
 
 #define create_read_method(name, output_ty, should_swap)                                                               \
   static inline output_ty name(u8 const *ptr) {                                                                        \
-    typedef union {                                                                                                    \
-      u8 u[sizeof(output_ty)];                                                                                         \
-      output_ty t;                                                                                                     \
-    } pun;                                                                                                             \
-                                                                                                                       \
-    output_ty raw = ((pun const *)ptr)->t;                                                                             \
+    /* Class-file fields can start at any byte offset. */                                                             \
+    output_ty raw;                                                                                                     \
+    __builtin_memcpy(&raw, ptr, sizeof(raw));                                                                          \
     return (should_swap) ? bswap_generic(raw) : raw;                                                                   \
   }
 

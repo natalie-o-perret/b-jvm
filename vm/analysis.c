@@ -1049,8 +1049,11 @@ analyze:
   for (int i = 0; i < code->insn_count; ++i) {
     bytecode_insn *insn = &code->code[i];
     if (insn->original_pc == iter.pc) {
-      use_stack_map_frame(&ctx, &iter);
-      if (stack_map_frame_iterator_has_next(&iter)) {
+      // An explicit frame (including full_frame) may also start at pc 0.
+      do {
+        use_stack_map_frame(&ctx, &iter);
+        if (!stack_map_frame_iterator_has_next(&iter))
+          break;
         const char *c_str_error;
         if (stack_map_frame_iterator_next(&iter, &c_str_error)) { // stackmaptable issue
           *error = make_heap_str(strlen(c_str_error));
@@ -1058,7 +1061,7 @@ analyze:
           result = -1;
           goto inval;
         }
-      }
+      } while (insn->original_pc == iter.pc);
     } else if (missing_smt) {
       if (state_terminated) { // should be able to recover
         CHECK(ctx.known_stacks[i]);

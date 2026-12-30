@@ -5,6 +5,17 @@
 #ifndef BJVM_H
 #define BJVM_H
 
+#ifndef BJVM_JDK_VERSION
+#define BJVM_JDK_VERSION 23
+#endif
+#if BJVM_JDK_VERSION == 27
+#define BJVM_JAVA_HOME "jdk27"
+#elif BJVM_JDK_VERSION == 23
+#define BJVM_JAVA_HOME "jdk23"
+#else
+#error "Unsupported java.base layout"
+#endif
+
 #include <async.h>
 #include <types.h>
 #include <wchar.h>
@@ -152,7 +163,6 @@ typedef struct obj_header {
 
 typedef enum : u32 {
   IS_MARK_WORD = 1 << 0,
-  IS_REACHABLE = 1 << 1,
 } mark_word_flags;
 
 struct vm;
@@ -428,9 +438,6 @@ typedef struct vm {
   // name -> padding bytes)
   string_hash_table class_padding;
 
-  // Defined moules  (name -> module *)
-  string_hash_table modules;
-
   // Overrides for stdio (if nullptr, uses the default implementation)
   read_bytes read_stdin;
   poll_available_bytes poll_available_stdin;
@@ -489,7 +496,10 @@ typedef struct vm {
 } vm;
 
 struct cached_classdescs *cached_classes(vm *vm);
-void remove_unsafe_allocation(vm *vm, void *allocation);
+// Use for native allocations that can outlive a scheduler yield. Held until
+// vm_free or teardown of their owning VM, whichever happens first.
+void *vm_malloc(vm *vm, size_t bytes);
+void vm_free(vm *vm, void *allocation);
 classloader *get_current_classloader(vm_thread *thread);
 
 // Java Module
@@ -500,7 +510,10 @@ typedef struct module {
   // TODO add exports, imports, yada yada
 } module;
 
-int define_module(vm *vm, slice module_name, obj_header *module);
+module *define_module(vm *vm, classloader *cl, slice module_name, obj_header *mirror);
+void bind_module_packages(classloader *cl);
+module *module_for_name(classloader *cl, slice name);
+bool is_image_loader(obj_header *mirror);
 
 typedef struct {
   // Overrides for stdio (if nullptr, uses the default implementation)
@@ -730,6 +743,8 @@ classdesc *bootstrap_lookup_class(vm_thread *thread, slice name);
 
 classdesc *bootstrap_lookup_class_impl(vm_thread *thread, slice name, bool raise_class_not_found);
 classdesc *define_bootstrap_class(vm_thread *thread, slice chars, const u8 *classfile_bytes, size_t classfile_len);
+classdesc *define_named_class(vm_thread *thread, classloader *cl, slice name, const u8 *bytes,
+                              size_t length, bool hidden);
 classdesc *define_class(vm_thread *thread, classloader *cl, slice chars, const u8 *classfile_bytes,
                         size_t classfile_len);
 cp_method *method_lookup(classdesc *classdesc, const slice name, const slice descriptor, bool superclasses,

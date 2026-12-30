@@ -1,3 +1,4 @@
+#include <linkage.h>
 #include <monitors.h>
 #include <natives-dsl.h>
 #include <roundrobin_scheduler.h>
@@ -9,7 +10,7 @@ DECLARE_NATIVE("java/lang", Object, hashCode, "()I") {
 // Check whether the class is cloneable.
 static bool cloneable(vm *vm, classdesc *cd) { return instanceof(cd, cached_classes(vm)->cloneable); }
 
-DECLARE_NATIVE("java/lang", Object, clone, "()Ljava/lang/Object;") {
+static stack_value clone_object(vm_thread *thread, handle *obj) {
   switch (obj->obj->descriptor->kind) {
   case CD_KIND_ORDINARY_ARRAY: {
     obj_header *new_array = CreateObjectArray1D(thread, obj->obj->descriptor->one_fewer_dim, ArrayLength(obj->obj));
@@ -44,6 +45,22 @@ DECLARE_NATIVE("java/lang", Object, clone, "()Ljava/lang/Object;") {
   default:
     UNREACHABLE();
   }
+}
+
+DECLARE_ASYNC_NATIVE("java/lang", Object, clone, "()Ljava/lang/Object;", locals(handle *copy;),
+                     invoked_methods(invoked_method(call_interpreter))) {
+  stack_value result = clone_object(thread, obj);
+#if BJVM_ENABLE_FINALIZATION
+  if (result.obj && result.obj->descriptor->has_finalizer) {
+    self->copy = make_handle(thread, result.obj);
+    cp_method *reg = finalizer_registration(thread);
+    if (reg)
+      AWAIT(call_interpreter, thread, reg, (stack_value[]){{.obj = self->copy->obj}});
+    result.obj = self->copy->obj;
+    drop_handle(thread, self->copy);
+  }
+#endif
+  ASYNC_END(result);
 }
 
 DECLARE_NATIVE("java/lang", Object, getClass, "()Ljava/lang/Class;") {

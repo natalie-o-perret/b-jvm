@@ -3,13 +3,24 @@ project(bjvm VERSION 0.1
         DESCRIPTION "Portable JVM implementation"
         LANGUAGES C CXX)
 
+# The native mirrors must match the java.base image used at run time.
+set(BJVM_JDK_VERSION "23" CACHE STRING "OpenJDK runtime image layout (23 or 27)")
+set_property(CACHE BJVM_JDK_VERSION PROPERTY STRINGS 23 27)
+if (NOT BJVM_JDK_VERSION MATCHES "^(23|27)$")
+    message(FATAL_ERROR "BJVM_JDK_VERSION must be 23 or 27")
+endif ()
+add_compile_definitions(BJVM_JDK_VERSION=${BJVM_JDK_VERSION})
+file(WRITE "${CMAKE_BINARY_DIR}/jdk-version.txt" "${BJVM_JDK_VERSION}\n")
+
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_CXX_STANDARD 23)
 
 list(APPEND CMAKE_MODULE_PATH ${bjvm_SOURCE_DIR}/cmake)
 
-include(Doctest)
 include(CTest)
+if (BUILD_TESTING)
+    include(Doctest)
+endif ()
 include(AsanSupport)
 include(LtoSupport)
 include(PostprocessWasm)
@@ -51,5 +62,9 @@ if (EMSCRIPTEN)
     run_emscripten_postprocess(bjvm_main)
 
     target_link_libraries(bjvm_main PRIVATE bjvm_static)
-    target_link_options(bjvm_main PUBLIC -sWASMFS -sENVIRONMENT=web,worker -sMODULARIZE -sEXPORT_ES6=1 --emit-tsd bjvm_main.d.ts)
+    target_link_options(bjvm_main PUBLIC -sWASMFS -sENVIRONMENT=web,worker -sMODULARIZE -sEXPORT_ES6=1)
+    option(BJVM_EMIT_TYPES "Generate TypeScript declarations with tsc" ON)
+    if (BJVM_EMIT_TYPES)
+        target_link_options(bjvm_main PUBLIC --emit-tsd bjvm_main.d.ts)
+    endif ()
 endif ()

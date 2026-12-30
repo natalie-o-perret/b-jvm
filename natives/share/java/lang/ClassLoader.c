@@ -1,4 +1,6 @@
 #include <natives-dsl.h>
+#include "objects.h"
+#include "exceptions.h"
 
 DECLARE_NATIVE("java/lang", ClassLoader, registerNatives, "()V") { return value_null(); }
 
@@ -7,7 +9,18 @@ DECLARE_NATIVE("java/lang", ClassLoader, findLoadedClass0, "(Ljava/lang/String;)
   heap_string read = AsHeapString(args[0].handle->obj, on_oom);
   exchange_slashes_and_dots((slice *)&read, hslc(read)); // TODO unjank
   classloader *cl = unmirror_classloader(thread->vm, obj->obj);
-  classdesc *cd = hash_table_lookup(&cl->loaded, read.chars, read.len);
+  classdesc *cd = hash_table_lookup(&cl->initiating, read.chars, read.len);
+  // Platform classes live in the flat runtime image. The JDK service loader
+  // asks the module's actual loader for them (Class.forName(Module, name)).
+  // Restrict delegation to packages that this exact loader owns.
+  if (!cd && is_image_loader(obj->obj)) {
+    module *owner = module_for_name(thread->vm->bootstrap_classloader, hslc(read));
+    if (owner && LoadFieldObject(owner->reflection_object, "java/lang/ClassLoader", "loader") == obj->obj) {
+      cd = bootstrap_lookup_class_impl(thread, hslc(read), false);
+      if (cd)
+        (void)hash_table_insert(&cl->initiating, read.chars, read.len, cd);
+    }
+  }
 
   free_heap_str(read);
   return (stack_value){.obj = cd ? (void *)get_class_mirror(thread, cd) : nullptr};
@@ -42,27 +55,29 @@ enum { FLAG_HIDDEN_CLASS = 2 };
 stack_value define_class_shared_impl(vm_thread *thread, handle *loader, handle *parent_class, handle *name,
                                      u8 *data_bytes, int offset, int length, handle *pd, bool initialize, int flags,
                                      handle *source) {
-  DCHECK(offset == 0);
-
-  heap_string name_str = AsHeapString(name->obj, on_oom);
-  // Replace . with / and then append . <random string>
+  if (offset < 0 || length < 0) {
+    raise_array_index_oob_exception(thread, offset, length);
+    return value_null();
+  }
+  heap_string name_str = name->obj ? AsHeapString(name->obj, on_oom) : make_heap_str(0);
   for (u32 i = 0; i < name_str.len; ++i)
     if (name_str.chars[i] == '.')
       name_str.chars[i] = '/';
 
-  INIT_STACK_STRING(cf_name, 1000);
+  slice cf_name = hslc(name_str);
   bool is_hidden = flags & FLAG_HIDDEN_CLASS;
+  heap_string hidden_name = {0};
   if (is_hidden) {
-    cf_name = bprintf(cf_name, "%.*s.%d", fmt_slice(name_str), incr++);
-  } else {
-    cf_name = bprintf(cf_name, "%.*s", fmt_slice(name_str));
+    hidden_name = make_heap_str(name_str.len + 16);
+    cf_name = bprintf(hslc(hidden_name), "%.*s.%d", fmt_slice(name_str), incr++);
   }
 
-  // Now append some random stuff to the name
-  classdesc *result = define_class(thread, unmirror_classloader(thread->vm, loader->obj), cf_name, data_bytes, length);
-
+  classdesc *result = define_named_class(thread, unmirror_classloader(thread->vm, loader->obj), cf_name,
+                                         data_bytes + offset, length, is_hidden);
+  if (is_hidden)
+    free_heap_str(hidden_name);
   free_heap_str(name_str);
-  if (initialize) {
+  if (result && initialize) {
     initialize_class_t pox = {.args = {thread, result}};
     thread->stack.synchronous_depth++;
     future_t fut = initialize_class(&pox);
@@ -105,7 +120,15 @@ DECLARE_NATIVE("java/lang", ClassLoader, defineClass1,
   int length = args[4].i;
   handle *pd = args[5].handle;
 
-  DCHECK(length <= ArrayLength(data->obj));
+  if (!data->obj) {
+    raise_null_pointer_exception(thread);
+    return value_null();
+  }
+  int size = ArrayLength(data->obj);
+  if (length < 0 || offset < 0 || offset > size - length) {
+    raise_array_index_oob_exception(thread, offset, size);
+    return value_null();
+  }
   u8 *data_bytes = ArrayData(data->obj);
 
   return define_class_shared_impl(thread, loader, nullptr, name, data_bytes, offset, length, pd, false, 0, nullptr);
@@ -125,7 +148,15 @@ DECLARE_NATIVE("java/lang", ClassLoader, defineClass0,
   int flags = args[8].i;
   handle *source = args[9].handle;
 
-  DCHECK(length <= ArrayLength(data->obj));
+  if (!data->obj) {
+    raise_null_pointer_exception(thread);
+    return value_null();
+  }
+  int size = ArrayLength(data->obj);
+  if (length < 0 || offset < 0 || offset > size - length) {
+    raise_array_index_oob_exception(thread, offset, size);
+    return value_null();
+  }
   u8 *data_bytes = ArrayData(data->obj);
 
   return define_class_shared_impl(thread, loader, parent_class, name, data_bytes, offset, length, pd, initialize, flags,

@@ -1620,6 +1620,17 @@ static int no_smt_found(attribute_code *code) {
   return 1;
 }
 
+// JVMS 4.1 allows any minor version through Java 11. From Java 12 onwards
+// 65535 is reserved for preview features, which this VM does not enable.
+static const char *classfile_version_error(u16 major, u16 minor) {
+  if (major < CLASSFILE_MIN_MAJOR || major > CLASSFILE_MAX_MAJOR)
+    return "Unsupported class file version";
+  if (major < 56 || minor == 0)
+    return nullptr;
+  return minor == UINT16_MAX ? "Preview features are not enabled for class file version"
+                             : "Invalid minor version for class file version";
+}
+
 parse_result_t parse_classfile(const u8 *bytes, size_t len, classdesc *result, heap_string *error) {
   cf_byteslice reader = {.bytes = bytes, .len = len};
   classdesc *cf = result;
@@ -1647,9 +1658,20 @@ parse_result_t parse_classfile(const u8 *bytes, size_t len, classdesc *result, h
 
   u16 minor = reader_next_u16(&reader, "minor version");
   u16 major = reader_next_u16(&reader, "major version");
+  const char *version_error = classfile_version_error(major, minor);
+  if (version_error) {
+    if (error) {
+      INIT_STACK_STRING(message, 160);
+      *error = make_heap_str_from(bprintf(message, "%s %u.%u (supported major versions %d through %d)",
+                                          version_error, (unsigned)major, (unsigned)minor,
+                                          CLASSFILE_MIN_MAJOR, CLASSFILE_MAX_MAJOR));
+    }
+    arena_uninit(&cf->arena);
+    result->state = CD_STATE_LINKAGE_ERROR;
+    return PARSE_UNSUPPORTED_VERSION;
+  }
 
   bool maybe_missing_smt = major < 50;
-  (void)minor;
 
   cf->pool = parse_constant_pool(&reader, &ctx);
   cf->access_flags = reader_next_u16(&reader, "access flags");

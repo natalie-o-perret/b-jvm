@@ -25,6 +25,10 @@ typedef struct classloader {
   string_hash_table loaded;
   // set of classes for which this loader is an initiating loader
   string_hash_table initiating;
+  // A name can be reused by an independent loader. The modules table owns
+  // descriptors, and the per-package index borrows those descriptors.
+  string_hash_table modules;
+  string_hash_table module_packages;
 } classloader;
 
 // CONTRACT: java_mirror must be null or a (subclass of) java/lang/ClassLoader, and not already registered.

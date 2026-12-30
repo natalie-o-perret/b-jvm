@@ -30,6 +30,7 @@ typedef struct {
   uintptr_t val;
 } wasm_type;
 
+wasm_type jvm_type_to_wasm(type_kind kind);
 wasm_type wasm_void();
 wasm_type wasm_int32();
 wasm_type wasm_float32();
@@ -127,7 +128,7 @@ typedef enum {
   WASM_OP_KIND_I32_EQ = 0x46,
   WASM_OP_KIND_REF_EQ = 0x46,
   WASM_OP_KIND_I32_NE = 0x47,
-  WASM_OP_KIND_REF_NE = 0x46,
+  WASM_OP_KIND_REF_NE = 0x47,
   WASM_OP_KIND_I32_LT_S = 0x48,
   WASM_OP_KIND_I32_LT_U = 0x49,
   WASM_OP_KIND_I32_GT_S = 0x4A,

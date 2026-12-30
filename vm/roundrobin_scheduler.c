@@ -1,4 +1,5 @@
-// TODO better memory management. It's horrible rn
+// A queue owns its argument copies. The scheduler's executions array
+// owns all live records, including completed calls awaiting JS delivery.
 
 #include "roundrobin_scheduler.h"
 
@@ -77,7 +78,6 @@ static void free_thread_info_shutdown(thread_info *info) {
 
   for (int call_i = 0; call_i < arrlen(info->call_queue); call_i++) {
     pending_call *pending = &info->call_queue[call_i];
-    free_execution_record(pending->record);
     free(pending->call.args.args);
   }
 
@@ -91,17 +91,28 @@ void rr_scheduler_init(rr_scheduler *scheduler, vm *vm) {
   scheduler->_impl = calloc(1, sizeof(impl));
 }
 
+static void destroy_record(execution_record *record) {
+  if (record->js_handle != -1)
+    drop_js_handle(record->vm, record->js_handle);
+  free(record);
+}
+
 void rr_scheduler_uninit(rr_scheduler *scheduler) {
   impl *I = scheduler->_impl;
+  if (!I)
+    return;
   for (int i = 0; i < arrlen(I->round_robin); i++) {
     free_thread_info_shutdown(I->round_robin[i]);
   }
   for (int i = 0; i < arrlen(I->executions); i++) {
-    free(I->executions[i]);
+    destroy_record(I->executions[i]);
   }
   arrfree(I->executions);
   arrfree(I->round_robin);
   free(I);
+  scheduler->_impl = nullptr;
+  if (scheduler->vm->scheduler == scheduler)
+    scheduler->vm->scheduler = nullptr;
 }
 
 static bool is_sleeping(thread_info *info, u64 time) {
@@ -209,6 +220,23 @@ bool only_daemons_running(thread_info **thread_info) {
   return true;
 }
 
+static void complete_call(rr_scheduler *scheduler, thread_info *info, pending_call *call) {
+  impl *impl = scheduler->_impl;
+  execution_record *rec = call->record;
+  rec->status = SCHEDULER_RESULT_DONE;
+  rec->returned = call->call._result;
+
+  if (call->call.args.method->descriptor->return_type.repr_kind == TYPE_KIND_REFERENCE && rec->returned.obj) {
+    // Create a handle
+    rec->js_handle = make_js_handle(scheduler->vm, rec->returned.obj);
+  } else {
+    rec->js_handle = -1; // no handle here
+  }
+
+  free(call->call.args.args); // free the copied arguments
+  unshift(scheduler, impl, info);
+}
+
 scheduler_status_t rr_scheduler_step(rr_scheduler *scheduler) {
   impl *impl = scheduler->_impl;
 
@@ -246,19 +274,7 @@ scheduler_status_t rr_scheduler_step(rr_scheduler *scheduler) {
   future_t fut = call_interpreter(&call->call);
 
   if (fut.status == FUTURE_READY) {
-    execution_record *rec = call->record;
-    rec->status = SCHEDULER_RESULT_DONE;
-    rec->returned = call->call._result;
-
-    if (call->call.args.method->descriptor->return_type.repr_kind == TYPE_KIND_REFERENCE && rec->returned.obj) {
-      // Create a handle
-      rec->js_handle = make_js_handle(scheduler->vm, rec->returned.obj);
-    } else {
-      rec->js_handle = -1; // no handle here
-    }
-
-    free(call->call.args.args); // free the copied arguments
-    unshift(scheduler, impl, info);
+    complete_call(scheduler, info, call);
   } else {
     info->wakeup_info = (void *)fut.wakeup;
   }
@@ -289,22 +305,30 @@ scheduler_status_t rr_scheduler_execute_immediately(execution_record *record) {
     if (I->round_robin[i]->thread == record->thread) {
       thread_info *info = I->round_robin[i];
       while (arrlen(info->call_queue) > 0) {
+        if (is_sleeping(info, get_unix_us())) {
+          raise_vm_exception(record->thread, STR("java/lang/IllegalStateException"),
+                             STR("Cannot synchronously resume a sleeping thread"));
+          return SCHEDULER_RESULT_INVAL;
+        }
+        info->wakeup_info = nullptr;
         pending_call *call = &info->call_queue[0];
         info->thread->stack.synchronous_depth++; // force it to be synchronous
         future_t fut = call_interpreter(&call->call);
         info->thread->stack.synchronous_depth--;
 
         if (fut.status == FUTURE_NOT_READY) {
-          // Raise IllegalStateException
+          // A failed sync attempt keeps the original asynchronous call alive.
+          info->wakeup_info = (void *)fut.wakeup;
           raise_vm_exception(record->thread, STR("java/lang/IllegalStateException"),
                              STR("Cannot synchronously execute this method"));
           return SCHEDULER_RESULT_INVAL;
         }
 
-        arrdel(info->call_queue, 0);
-        if (call->record == record) {
+        // complete_call removes the queue head and may free the thread_info.
+        bool reached = call->record == record;
+        complete_call(scheduler, info, call);
+        if (reached)
           return SCHEDULER_RESULT_DONE;
-        }
       }
 
       break;
@@ -321,7 +345,7 @@ bool is_nth_arg_reference(cp_method *method, int i) {
   return i == 0 || method->descriptor->args[i - 1].repr_kind == TYPE_KIND_REFERENCE;
 }
 
-void rr_scheduler_enumerate_gc_roots(rr_scheduler *scheduler, object **stbds_vector) {
+void rr_scheduler_enumerate_gc_roots(rr_scheduler *scheduler, object ***stbds_vector) {
   // Iterate through all pending_calls and add object arguments as roots
   impl *I = scheduler->_impl;
   for (int i = 0; i < arrlen(I->round_robin); i++) {
@@ -330,7 +354,7 @@ void rr_scheduler_enumerate_gc_roots(rr_scheduler *scheduler, object **stbds_vec
       pending_call *call = &info->call_queue[j];
       for (int k = 0; k < method_argc(call->call.args.method); k++) {
         if (is_nth_arg_reference(call->call.args.method, k)) {
-          arrput(stbds_vector, &call->call.args.args[k].obj);
+          arrput(*stbds_vector, &call->call.args.args[k].obj);
         }
       }
     }
@@ -349,6 +373,7 @@ execution_record *rr_scheduler_run(rr_scheduler *scheduler, call_interpreter_t c
   pending_call pending = {.call = call, .record = calloc(1, sizeof(execution_record))};
   execution_record *rec = pending.record;
   rec->status = SCHEDULER_RESULT_MORE;
+  rec->js_handle = -1;
   rec->vm = scheduler->vm;
   rec->thread = thread;
   rec->_impl = scheduler->_impl;
@@ -359,9 +384,6 @@ execution_record *rr_scheduler_run(rr_scheduler *scheduler, call_interpreter_t c
 }
 
 void free_execution_record(execution_record *record) {
-  if (record->js_handle != -1) {
-    drop_js_handle(record->vm, record->js_handle);
-  }
   impl *I = record->_impl;
   for (int i = 0; i < arrlen(I->executions); i++) {
     if (I->executions[i] == record) {
@@ -369,5 +391,5 @@ void free_execution_record(execution_record *record) {
       break;
     }
   }
-  free(record);
+  destroy_record(record);
 }

@@ -166,46 +166,33 @@ DECLARE_NATIVE("java/lang", Class, initClassName, "()Ljava/lang/String;") {
   return (stack_value){.obj = str};
 }
 
-DECLARE_NATIVE("java/lang", Class, forName0,
-               "(Ljava/lang/String;ZLjava/lang/ClassLoader;Ljava/lang/"
-               "Class;)Ljava/lang/Class;") {
+#if BJVM_JDK_VERSION >= 27
+#define FOR_NAME_DESCRIPTOR "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;"
+#else
+#define FOR_NAME_DESCRIPTOR "(Ljava/lang/String;ZLjava/lang/ClassLoader;Ljava/lang/Class;)Ljava/lang/Class;"
+#endif
+DECLARE_NATIVE("java/lang", Class, forName0, FOR_NAME_DESCRIPTOR) {
   // Read args[0] as a string
   obj_header *name_obj = args[0].handle->obj;
-  obj_header *classloader = args[2].handle->obj;
+  obj_header *loader_obj = args[2].handle->obj;
 
   bool should_initialize = args[1].i;
 
   heap_string name_str = AsHeapString(name_obj, oom);
   exchange_slashes_and_dots((slice *)&name_str, hslc(name_str));
-  classdesc *c;
-  if (classloader == nullptr) {
-    c = bootstrap_lookup_class(thread, hslc(name_str));
-    if (thread->current_exception) { // e.g. ClassNotFoundException
-      return value_null();
-    }
-  } else {
-    // Invoke findClass on the classloader
-    cp_method *find_class = method_lookup(classloader->descriptor, STR("loadClass"),
-                                          STR("(Ljava/lang/String;)Ljava/lang/Class;"), true, false);
-    CHECK(find_class);
-    stack_value loadClass_args[2] = {{.obj = classloader}, {.obj = name_obj}};
-    stack_value result = call_interpreter_synchronous(thread, find_class, loadClass_args);
-    if (thread->current_exception) {
-      // loadClass threw an exception, propagate it
-      return value_null();
-    }
-    if (result.obj == nullptr) {
-      // Raise ClassNotFoundException. Name uses slashes for some reason
-      raise_vm_exception(thread, STR("java/lang/ClassNotFoundException"), hslc(name_str));
-      return value_null();
-    }
-    c = unmirror_class(result.obj);
-  }
+  classloader *loader = unmirror_classloader(thread->vm, loader_obj);
+  lookup_class_t lookup = {.args = {thread, hslc(name_str), loader, true}};
+  thread->stack.synchronous_depth++;
+  future_t loaded = lookup_class(&lookup);
+  thread->stack.synchronous_depth--;
+  CHECK(loaded.status == FUTURE_READY);
+  free_heap_str(name_str);
 
-  int error = link_class(thread, c);
-  CHECK(!error);
+  classdesc *c = lookup._result;
+  if (!c || link_class(thread, c))
+    return value_null();
 
-  if (c && should_initialize) {
+  if (should_initialize) {
     initialize_class_t ctx = {.args = {thread, c}};
     thread->stack.synchronous_depth++;
     future_t f = initialize_class(&ctx);
@@ -217,11 +204,7 @@ DECLARE_NATIVE("java/lang", Class, forName0,
     }
   }
 
-  free_heap_str(name_str);
-
-  if (c) {
-    return (stack_value){.obj = (void *)get_class_mirror(thread, c)};
-  }
+  return (stack_value){.obj = (void *)get_class_mirror(thread, c)};
 
 oom:
   return value_null();
