@@ -18,6 +18,12 @@ public class ModuleProbe {
         private final String prefix;
         Loader(ClassLoader parent) { super(parent); prefix = parent == null ? "provider." : "client."; }
 
+        @Override public Class<?> loadClass(String name) throws ClassNotFoundException {
+            // Catch-type resolution can invoke this loader while an exception is in flight.
+            if (name.equals("java.lang.ClassNotFoundException")) System.gc();
+            return super.loadClass(name);
+        }
+
         @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
             if (!name.startsWith(prefix)) throw new ClassNotFoundException(name);
             String path = "payload/" + name.replace('.', '/') + ".class";
@@ -93,6 +99,9 @@ public class ModuleProbe {
         Supplier<?> before = probe(first, "");
         check(before.getClass().getModule() == left);
         check(!left.canRead(target));
+        Supplier<?> lookup = probe(first, "$Lookup");
+        check("optional.Driver".equals(lookup.get()));
+        check("optional.Driver".equals(lookup.get())); // cached catch type
 
         // A qualified export alone is not enough. Superclass resolution has
         // to use the class being defined, not the current ClassLoader frame.

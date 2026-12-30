@@ -2916,18 +2916,24 @@ static exception_table_entry *find_exception_handler(vm_thread *thread, stack_fr
     exception_table_entry *ent = &table->entries[i];
 
     if (ent->start_insn <= pc_ && pc_ < ent->end_insn) {
-      if (ent->catch_type) {
-        int error = resolve_class(thread, ent->catch_type) || link_class(thread, ent->catch_type->classdesc);
-        if (error)
-          continue; // can happen if the current classloader != verifier classloader?
+      cp_class_info *type = ent->catch_type;
+      if (type && (!type->classdesc || type->classdesc->state < CD_STATE_LINKED)) {
+        // A custom loader may run Java code and trigger a moving GC. Keep
+        // the thrown object rooted, leaving the loader a clean exception slot.
+        handle *pending = make_handle(thread, thread->current_exception);
+        thread->current_exception = nullptr;
+        int error = resolve_class(thread, type) || link_class(thread, type->classdesc);
+        if (!error)
+          thread->current_exception = pending->obj;
+        drop_handle(thread, pending);
+        if (error) {
+          DCHECK(thread->current_exception);
+          return nullptr; // Propagate the linkage failure to the caller.
+        }
       }
 
-      if (!ent->catch_type || instanceof(exception_type, ent->catch_type->classdesc)) {
-        if (ent->catch_type)
-          DCHECK(ent->catch_type->classdesc->state >= CD_STATE_INITIALIZED);
-
+      if (!type || instanceof(exception_type, type->classdesc))
         return ent;
-      }
     }
   }
 
