@@ -80,6 +80,8 @@ public class BridgeProbe {
         return "ok";
     }
 
+    public static int feature() { return Runtime.version().feature(); }
+
     public static boolean modules() {
         Module base = String.class.getModule();
         return base != null && "java.base".equals(base.getName()) &&

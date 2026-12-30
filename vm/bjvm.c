@@ -521,7 +521,7 @@ static slice get_default_boot_cp() {
   }
 #endif
 
-  return STR("./jdk23.jar");
+  return STR("./" BJVM_JAVA_HOME ".jar");
 }
 
 vm_options default_vm_options() {
@@ -1440,7 +1440,9 @@ classdesc *define_named_class(vm_thread *thread, classloader *cl, slice chars, c
 
   parse_result_t error = parse_classfile(classfile_bytes, classfile_len, class, &format_error);
   if (error != PARSE_SUCCESS) {
-    raise_vm_exception(thread, STR("java/lang/ClassFormatError"), hslc(format_error));
+    raise_vm_exception(thread, error == PARSE_UNSUPPORTED_VERSION ? STR("java/lang/UnsupportedClassVersionError")
+                                                                 : STR("java/lang/ClassFormatError"),
+                       hslc(format_error));
     class->linkage_error = thread->current_exception;
     free_heap_str(format_error);
 
@@ -2225,6 +2227,12 @@ struct native_Class *get_class_mirror(vm_thread *thread, classdesc *cd) {
 
   if (class_mirror) {
     class_mirror->reflected_class = cd;
+#if BJVM_JDK_VERSION >= 27
+    // Class.isPrimitive and getModifiers now read the mirror directly.
+    class_mirror->primitive = cd->kind == CD_KIND_PRIMITIVE;
+    class_mirror->classFileAccessFlags = cd->access_flags;
+    class_mirror->modifiers = cd->access_flags & ~0x0020; // Exclude ACC_SUPER.
+#endif
     if (cd->module) {
       class_mirror->module = cd->module->reflection_object;
     }

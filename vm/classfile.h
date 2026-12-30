@@ -901,13 +901,14 @@ attribute *find_attribute_by_kind(classdesc *desc, attribute_kind kind);
 char *parse_field_descriptor(const char **chars, size_t len, field_descriptor *result, arena *arena);
 char *parse_method_descriptor(slice entry, method_descriptor *result, arena *arena);
 
-typedef enum { PARSE_SUCCESS = 0, PARSE_ERR = 1 } parse_result_t;
+enum { CLASSFILE_MIN_MAJOR = 45, CLASSFILE_MAX_MAJOR = 71 }; // Java 1.0 through Java 27
+typedef enum { PARSE_SUCCESS = 0, PARSE_ERR, PARSE_UNSUPPORTED_VERSION } parse_result_t;
 
 /**
  * Parse a Java class file.
  *
- * The error message corresponds to a ClassFormatError in Java land.
- * (UnsupportedClassVersionErrors and VerifyErrors should be raised elsewhere.)
+ * A valid header with an unsupported version returns PARSE_UNSUPPORTED_VERSION.
+ * Other parse failures return PARSE_ERR (ClassFormatError).
  *
  * @param bytes Start byte of the classfile.
  * @param len Length of the classfile in bytes.

@@ -79,7 +79,6 @@ public final class CompilerBridge extends ForwardingJavaFileManager<JavaFileMana
     public static boolean run(String source, String index) {
         try {
             Thread.currentThread().setContextClassLoader(ClassLoader.getSystemClassLoader());
-            System.setProperty("java.vm.specification.version", "23");
             JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
             var std = compiler.getStandardFileManager(null, Locale.ROOT, StandardCharsets.UTF_8);
             CompilerBridge files = new CompilerBridge(std, index);

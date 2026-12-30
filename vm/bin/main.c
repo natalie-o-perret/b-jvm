@@ -14,6 +14,9 @@
 #include <tgmath.h>
 
 EMSCRIPTEN_KEEPALIVE
+int ffi_jdk_version(void) { return BJVM_JDK_VERSION; }
+
+EMSCRIPTEN_KEEPALIVE
 vm *ffi_create_vm(const char *classpath, size_t heap_size, write_bytes stdout_, write_bytes stderr_) {
   vm_options options = default_vm_options();
   options.classpath = (slice){.chars = (char *)classpath, .len = (int)strlen(classpath)};

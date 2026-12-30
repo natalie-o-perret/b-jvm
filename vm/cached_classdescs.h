@@ -36,6 +36,7 @@ extern "C" {
   X(file_not_found_exception, "java/io/FileNotFoundException")                                                         \
   X(io_exception, "java/io/IOException")                                                                               \
   X(interrupted_exception, "java/lang/InterruptedException")                                                           \
+  X(unsupported_class_version_error, "java/lang/UnsupportedClassVersionError")                                         \
   X(class_format_error, "java/lang/ClassFormatError")                                                                  \
   X(clone_not_supported_exception, "java/lang/CloneNotSupportedException")                                             \
   X(illegal_monitor_state_exception, "java/lang/IllegalMonitorStateException")                                         \

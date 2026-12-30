@@ -1,5 +1,5 @@
 import {execFileSync, spawnSync} from 'node:child_process';
-import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {gzipSync} from 'node:zlib';
@@ -12,6 +12,10 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 const root = resolve(here, '../..');
 const output = resolve(process.env.BOVINE_BUILD || join(root, 'build'));
 const runtime = resolve(process.env.BOVINE_RUNTIME || join(root, 'test'));
+const versionFile = join(output, 'jdk-version.txt');
+const jdk = existsSync(versionFile) ? Number(readFileSync(versionFile, 'utf8')) : 23;
+if (jdk !== 23 && jdk !== 27) throw new Error('Unsupported runtime layout ' + jdk);
+const home = 'jdk' + jdk;
 const benchmark = process.argv.includes('--benchmark');
 const files = new Map([['/', Buffer.from('<!doctype html><title>Bovine test</title>')]]);
 const tmp = mkdtempSync(join(tmpdir(), 'bovine-test-'));
@@ -28,12 +32,30 @@ try {
     files.set('/bridge.js', bundle.outputFiles[0].contents);
     files.set('/BridgeProbe.class', readFileSync(join(tmp, 'BridgeProbe.class')));
     files.set('/bjvm_main.wasm', readFileSync(join(output, 'bjvm_main.wasm')));
-    for (const path of ['jdk23.jar', 'jdk23/lib/modules', 'jdk23/lib/security/default.policy',
-        'jdk23/conf/security/java.security', 'jdk23/conf/security/java.policy']) {
+    const releases = [];
+    if (jdk === 27 && !benchmark) {
+        for (let release = 23; release <= jdk; release++) {
+            const name = 'Release' + release;
+            const source = join(tmp, name + '.java');
+            writeFileSync(source, `public class ${name} {
+                public static int sum() {
+                    return java.util.List.of(${release}, 1).stream().mapToInt(i -> i).sum();
+                }
+            }`);
+            execFileSync('javac', ['--release', String(release), '-proc:none', '-d', tmp, source], {stdio: 'inherit'});
+            const bytes = readFileSync(join(tmp, name + '.class'));
+            if (bytes.readUInt16BE(6) !== release + 44) throw new Error('Wrong class file version');
+            files.set('/' + name + '.class', bytes);
+            releases.push(release);
+        }
+    }
+    const assets = [home + '.jar', home + '/lib/modules', home + '/conf/security/java.security'];
+    if (jdk === 23) assets.push(home + '/lib/security/default.policy', home + '/conf/security/java.policy');
+    for (const path of assets) {
         files.set('/' + path, readFileSync(join(runtime, path)));
     }
     const runtimeBytes = [...files.entries()].reduce((sum, [path, data]) =>
-        sum + (path.startsWith('/jdk23') || path.endsWith('.class') ? data.byteLength : 0), 0);
+        sum + (path.startsWith('/' + home) || path.endsWith('.class') ? data.byteLength : 0), 0);
     server = createServer(({url}, res) => {
         if (!files.has(url)) return res.writeHead(404).end();
         const mime = url === '/' ? 'text/html' : url.endsWith('.js') ? 'text/javascript' :
@@ -43,7 +65,7 @@ try {
             res.writeHead(200, {'Content-Type': mime, 'Content-Length': gzip.length, 'Content-Encoding': 'gzip'});
             return res.end(gzip);
         }
-        if (url === '/jdk23.jar') {
+        if (url === '/' + home + '.jar') {
             res.writeHead(200, {'Content-Type': mime, 'Transfer-Encoding': 'chunked'});
             return res.end(files.get(url));
         }
@@ -61,12 +83,12 @@ try {
         worker.onerror = e => reject(new Error(e.message));
         setTimeout(() => reject(new Error('Bridge test timed out')), 60000);
         worker.postMessage(options);
-    }), {benchmark, runtimeBytes});
+    }), {benchmark, runtimeBytes, jdk, releases});
     if (result.error) throw new Error(result.error);
     const revision = spawnSync('git', ['describe', '--always', '--dirty'], {cwd: root, encoding: 'utf8'});
     console.log(JSON.stringify({
         revision: revision.stdout?.trim() || 'local', date: new Date().toISOString(),
-        browser: browser.version(), platform: process.platform, arch: process.arch, ...result
+        browser: browser.version(), jdk, releases, platform: process.platform, arch: process.arch, ...result
     }));
 } finally {
     await browser?.close();

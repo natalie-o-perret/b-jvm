@@ -8,6 +8,8 @@ import {gzipSync} from 'node:zlib';
 
 const {chromium} = createRequire(new URL('../test/package.json', import.meta.url))('playwright-core');
 const root = fileURLToPath(new URL('./dist/', import.meta.url));
+const version = readFileSync(join(root, 'jdk-version.txt'), 'utf8').trim();
+assert.ok(['23', '27'].includes(version));
 const files = new Set(readdirSync(root, {recursive: true, withFileTypes: true})
     .filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name)));
 const prefix = '/preview/javac/';
@@ -22,7 +24,7 @@ const server = createServer(({url}, res) => {
         res.writeHead(200, {'Content-Type': type, 'Content-Length': gzip.length, 'Content-Encoding': 'gzip'});
         return res.end(gzip);
     }
-    if (file.endsWith('/jdk23.jar')) {
+    if (file.endsWith(`/jdk${version}.jar`)) {
         res.writeHead(200, {'Content-Type': type, 'Transfer-Encoding': 'chunked'});
         return res.end(body);
     }
@@ -37,6 +39,7 @@ try {
     page.on('console', message => console.error(message.text()));
     page.on('pageerror', error => console.error(error));
     await page.goto('http://127.0.0.1:' + server.address().port + prefix);
+    assert.ok((await page.textContent('footer')).includes(`OpenJDK ${version} `));
     async function check(source, expected, status = 'Finished') {
         if (source) await page.fill('#source', source);
         await page.click('#run');
@@ -50,11 +53,12 @@ try {
     await check(`import java.nio.file.*;
 public class Main {
     public static void main(String[] args) throws Exception {
+        System.out.println(Runtime.version().feature());
         System.out.println(Files.exists(Path.of("/no-such-file")));
-        System.out.println(Path.of("/jdk23/lib/../lib/modules").toRealPath());
+        System.out.println(Path.of("/jdk${version}/lib/../lib/modules").toRealPath());
         System.out.println("Héllo 🐮");
     }
-}`, /false\s+\/jdk23\/lib\/modules\s+Héllo 🐮/);
+}`, new RegExp(String.raw`\b${version}\s+false\s+/jdk${version}/lib/modules\s+Héllo 🐮`));
     await page.click('#run');
     await page.click('#stop');
     assert.equal(await page.textContent('#status'), 'Stopped');
@@ -62,6 +66,7 @@ public class Main {
     assert.match(await page.inputValue('#source'), /squared/);
     await page.selectOption('#mode', 'jshell');
     await check(null, /\n21\s*$/);
+    await check('Runtime.version().feature()', new RegExp(String.raw`\n${version}\s*$`));
     await check('n * 2', /\n42\s*$/);
     await check('int broken = ;', /REJECTED/, 'Failed');
     await check('n + 4', /\n25\s*$/);

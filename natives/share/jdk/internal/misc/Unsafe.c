@@ -56,6 +56,11 @@ DECLARE_NATIVE("jdk/internal/misc", Unsafe, objectFieldOffset1, "(Ljava/lang/Cla
   return (stack_value){.l = result};
 }
 
+// Renamed in newer JDKs. Keep both names for the corresponding class libraries.
+DECLARE_NATIVE("jdk/internal/misc", Unsafe, knownObjectFieldOffset0, "(Ljava/lang/Class;Ljava/lang/String;)J") {
+  return Unsafe_objectFieldOffset1_cb0(thread, obj, args, argc);
+}
+
 DECLARE_NATIVE("jdk/internal/misc", Unsafe, staticFieldOffset0, "(Ljava/lang/reflect/Field;)J") {
   DCHECK(argc == 1);
   cp_field *reflect_field = *unmirror_field(args[0].handle->obj);
@@ -332,6 +337,19 @@ DECLARE_NATIVE("jdk/internal/misc", Unsafe, getReference, "(Ljava/lang/Object;J)
 DECLARE_NATIVE("jdk/internal/misc", Unsafe, getInt, "(Ljava/lang/Object;J)I") {
   DCHECK(argc == 2);
   return (stack_value){.i = *(int *)((uintptr_t)args[0].handle->obj + args[1].l)};
+}
+
+// The compact string helpers can access unaligned UTF-16 code units.
+DECLARE_NATIVE("jdk/internal/misc", Unsafe, getChar, "(Ljava/lang/Object;J)C") {
+  u16 ch;
+  memcpy(&ch, (void *)((uintptr_t)args[0].handle->obj + args[1].l), sizeof(ch));
+  return (stack_value){.i = ch};
+}
+
+DECLARE_NATIVE("jdk/internal/misc", Unsafe, putChar, "(Ljava/lang/Object;JC)V") {
+  u16 ch = (u16)args[2].i;
+  memcpy((void *)((uintptr_t)args[0].handle->obj + args[1].l), &ch, sizeof(ch));
+  return value_null();
 }
 
 DECLARE_NATIVE("jdk/internal/misc", Unsafe, getShort, "(Ljava/lang/Object;J)S") {

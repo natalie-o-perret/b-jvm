@@ -20,7 +20,7 @@ self.onmessage = async ({data: {mode, source}}) => {
         const [os, index] = await Promise.all([
             makeBovineOS({
                 runtimeUrl: '.', wasmLocation: './bjvm_main.wasm',
-                additionalRuntimeFiles: [mode === 'jshell' ? 'ShellBridge.class' : 'bridge.jar', 'jdk23/lib/tzdb.dat'],
+                additionalRuntimeFiles: [mode === 'jshell' ? 'ShellBridge.class' : 'bridge.jar', `jdk${__JDK_VERSION__}/lib/tzdb.dat`],
                 stdout: print, stderr: print
             }),
             mode === 'jshell' ? null : fetch('./types.txt').then(response => {

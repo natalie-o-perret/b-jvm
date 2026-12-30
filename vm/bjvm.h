@@ -5,6 +5,17 @@
 #ifndef BJVM_H
 #define BJVM_H
 
+#ifndef BJVM_JDK_VERSION
+#define BJVM_JDK_VERSION 23
+#endif
+#if BJVM_JDK_VERSION == 27
+#define BJVM_JAVA_HOME "jdk27"
+#elif BJVM_JDK_VERSION == 23
+#define BJVM_JAVA_HOME "jdk23"
+#else
+#error "Unsupported java.base layout"
+#endif
+
 #include <async.h>
 #include <types.h>
 #include <wchar.h>

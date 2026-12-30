@@ -166,9 +166,12 @@ DECLARE_NATIVE("java/lang", Class, initClassName, "()Ljava/lang/String;") {
   return (stack_value){.obj = str};
 }
 
-DECLARE_NATIVE("java/lang", Class, forName0,
-               "(Ljava/lang/String;ZLjava/lang/ClassLoader;Ljava/lang/"
-               "Class;)Ljava/lang/Class;") {
+#if BJVM_JDK_VERSION >= 27
+#define FOR_NAME_DESCRIPTOR "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;"
+#else
+#define FOR_NAME_DESCRIPTOR "(Ljava/lang/String;ZLjava/lang/ClassLoader;Ljava/lang/Class;)Ljava/lang/Class;"
+#endif
+DECLARE_NATIVE("java/lang", Class, forName0, FOR_NAME_DESCRIPTOR) {
   // Read args[0] as a string
   obj_header *name_obj = args[0].handle->obj;
   obj_header *loader_obj = args[2].handle->obj;

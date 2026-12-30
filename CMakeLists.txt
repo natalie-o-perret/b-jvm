@@ -3,6 +3,15 @@ project(bjvm VERSION 0.1
         DESCRIPTION "Portable JVM implementation"
         LANGUAGES C CXX)
 
+# The native mirrors must match the java.base image used at run time.
+set(BJVM_JDK_VERSION "23" CACHE STRING "OpenJDK runtime image layout (23 or 27)")
+set_property(CACHE BJVM_JDK_VERSION PROPERTY STRINGS 23 27)
+if (NOT BJVM_JDK_VERSION MATCHES "^(23|27)$")
+    message(FATAL_ERROR "BJVM_JDK_VERSION must be 23 or 27")
+endif ()
+add_compile_definitions(BJVM_JDK_VERSION=${BJVM_JDK_VERSION})
+file(WRITE "${CMAKE_BINARY_DIR}/jdk-version.txt" "${BJVM_JDK_VERSION}\n")
+
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_CXX_STANDARD 23)
 

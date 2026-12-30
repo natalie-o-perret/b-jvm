@@ -19,6 +19,12 @@ DECLARE_NATIVE("java/lang/ref", PhantomReference, refersTo0, "(Ljava/lang/Object
   return (stack_value){.i = ref->referent == args[0].handle->obj};
 }
 
+// JDK 27 delegates Reference.get() to get0. Earlier JDKs read the field directly.
+DECLARE_NATIVE("java/lang/ref", Reference, get0, "()Ljava/lang/Object;") {
+  struct native_Reference *ref = (void *)obj->obj;
+  return (stack_value){.obj = ref->referent};
+}
+
 DECLARE_NATIVE("java/lang/ref", Reference, refersTo0, "(Ljava/lang/Object;)Z") {
   DCHECK(argc == 1);
   struct native_Reference *ref = (void *)obj->obj;
@@ -29,6 +35,10 @@ DECLARE_NATIVE("java/lang/ref", Reference, clear0, "()V") {
   struct native_Reference *ref = (void *)obj->obj;
   ref->referent = nullptr;
   return value_null();
+}
+
+DECLARE_NATIVE("java/lang/ref", PhantomReference, clear0, "()V") {
+  return Reference_clear0_cb0(thread, obj, args, argc);
 }
 
 DECLARE_ASYNC_NATIVE("java/lang/ref", Reference, waitForReferencePendingList, "()V",

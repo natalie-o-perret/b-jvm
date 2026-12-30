@@ -9,7 +9,7 @@ export BROWSER_EXECUTABLE=/absolute/path/to/chromium
 npm test
 ```
 
-The build directory must contain `bjvm_main.js` and `bjvm_main.wasm`. The defaults are the repository's `build/` and Playwright's installed Chromium. Set `BOVINE_RUNTIME` to an alternative directory containing `jdk23.jar` and `jdk23/` to override the fixtures in `test/`.
+The build directory must contain `bjvm_main.js` and `bjvm_main.wasm`. The defaults are the repository's `build/` and Playwright's installed Chromium. Set `BOVINE_RUNTIME` to an alternative directory containing `jdk23.jar` and `jdk23/` to override the fixtures in `test/`. For a [JDK 27 build](../../docs/jdk.md), use javac 27 and point `BOVINE_RUNTIME` at the matching playground output containing `jdk27.jar` and `jdk27/`. The suite compiles and executes a stream reduction for every release from 23 through 27.
 
 The suite compiles a small Java class and calls it from a Chromium worker over loopback. It checks overload selection, explicit signatures, Unicode strings, handle lifetime, synchronous and queued results, and scheduling across sleeping and runnable threads.
 

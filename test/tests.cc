@@ -923,6 +923,11 @@ TEST_CASE("MemberName resolution by exact signature and reference kind") {
   REQUIRE(result.stdout_ == "overloads\nconstructor and method\nfield access\ndescriptor mismatch\n");
 }
 
+TEST_CASE("Class file versions through Java 27") {
+  auto result = run_test_case("test_files/classfile_versions", true, "ClassFileVersions");
+  REQUIRE(result.stdout_ == "Java 27\nlegacy versions\nunsupported versions\nmalformed headers\n");
+}
+
 TEST_CASE("Signature polymorphic handles") {
   auto result = run_test_case("test_files/signature_calls", true, "SignatureCalls");
   REQUIRE(result.stdout_ == "exact and adapted\nreferences\nvariables\n");

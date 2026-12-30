@@ -34,6 +34,8 @@ This table tracks the 20 issues open on [anematode/b-jvm](https://github.com/ane
 
 ## Reproduce
 
+For Java 27, see the [runtime build and compatibility notes](jdk.md). The commands below use the default Java 23 build.
+
 Use Linux, Emscripten 4.0.2 with zlib, CMake, Ninja, Node 24, GCC 14, OpenJDK 23.0.1 and Chromium. Set `JAVA_HOME` and `BROWSER_EXECUTABLE`. Activate Emscripten, then run from the project root.
 
 ```sh

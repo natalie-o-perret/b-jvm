@@ -44,18 +44,12 @@ DECLARE_NATIVE("sun/nio/fs", UnixNativeDispatcher, getcwd, "()[B") {
   return (stack_value){.obj = array};
 }
 
-stack_value stat_impl(value *args) {
+static stack_value stat_at(int dirfd, const char *path, int flags, obj_header *attrs) {
   struct stat st;
-
-  if (!args[1].handle)
-    return value_null();
-
-  uintptr_t buf = args[0].l;
-  int result = stat((char *)buf, &st);
-  if (result)
+  if (fstatat(dirfd, path, &st, flags))
     return (stack_value){.i = errno};
-
-  obj_header *attrs = args[1].handle->obj;
+  if (!attrs)
+    return (stack_value){.i = 0};
 
 #define MapAttrLong(name, value) StoreFieldLong(attrs, (#name), value)
 #define MapAttrInt(name, value) StoreFieldInt(attrs, (#name), value)
@@ -100,11 +94,17 @@ stack_value stat_impl(value *args) {
 }
 
 DECLARE_NATIVE("sun/nio/fs", UnixNativeDispatcher, stat0, "(JLsun/nio/fs/UnixFileAttributes;)I") {
-  return stat_impl(args);
+  return stat_at(AT_FDCWD, (const char *)(uintptr_t)args[0].l, 0, args[1].handle->obj);
+}
+
+DECLARE_NATIVE("sun/nio/fs", UnixNativeDispatcher, fstatat0, "(IJILsun/nio/fs/UnixFileAttributes;)I") {
+  return stat_at(args[0].i, (const char *)(uintptr_t)args[1].l, args[2].i, args[3].handle->obj);
 }
 
 DECLARE_NATIVE("sun/nio/fs", UnixNativeDispatcher, lstat0, "(JLsun/nio/fs/UnixFileAttributes;)V") {
-  stat_impl(args);
+  int error = stat_at(AT_FDCWD, (const char *)(uintptr_t)args[0].l, AT_SYMLINK_NOFOLLOW, args[1].handle->obj).i;
+  if (error)
+    thread->current_exception = create_unix_exception(thread, error);
   return value_null();
 }
 
@@ -166,6 +166,35 @@ DECLARE_NATIVE("sun/nio/fs", UnixNativeDispatcher, realpath0, "(J)[B") {
     memcpy(ArrayData(bytes), path, len);
   free(path);
   return (stack_value){.obj = bytes};
+}
+
+// BasicImageReader reads the module image with positional FileChannel I/O.
+// Match sun.nio.ch.IOStatus without advancing the descriptor's shared offset.
+static stack_value read_channel(vm_thread *thread, value *args, bool positional) {
+  int fd = LoadFieldInt(args[0].handle->obj, "fd");
+  int length = args[2].i;
+  if (length < 0 || (positional && args[3].l < 0)) {
+    raise_vm_exception(thread, STR("java/io/IOException"), STR("Invalid read range"));
+    return value_null();
+  }
+  void *buffer = (void *)(uintptr_t)args[1].l;
+  ssize_t n = positional ? pread(fd, buffer, length, args[3].l) : read(fd, buffer, length);
+  if (n >= 0)
+    return (stack_value){.i = n == 0 && length > 0 ? -1 : (s32)n};
+  if (errno == EINTR)
+    return (stack_value){.i = -3};
+  if (errno == EAGAIN)
+    return (stack_value){.i = -2};
+  raise_vm_exception(thread, STR("java/io/IOException"), STR("FileChannel read failed"));
+  return value_null();
+}
+
+DECLARE_NATIVE("sun/nio/ch", UnixFileDispatcherImpl, pread0, "(Ljava/io/FileDescriptor;JIJ)I") {
+  return read_channel(thread, args, true);
+}
+
+DECLARE_NATIVE("sun/nio/ch", UnixFileDispatcherImpl, read0, "(Ljava/io/FileDescriptor;JI)I") {
+  return read_channel(thread, args, false);
 }
 
 DECLARE_NATIVE("sun/nio/ch", UnixFileDispatcherImpl, size0, "(Ljava/io/FileDescriptor;)J") {

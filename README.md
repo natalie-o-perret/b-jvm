@@ -3,6 +3,8 @@
 [Issue tracker and build steps](docs/issues.md) · [Javac and JShell playground](js/playground/README.md) · [JS bridge and benchmarks](js/test/README.md) · [Interpreter guide](docs/interpreter.md) · [Code generator tests](test/jit/README.md)
 
 This branch targets trusted Java and Clojure experiments in Web Workers.
+It runs with [OpenJDK 23 or 27](docs/jdk.md) class libraries. The 27 build
+also runs the browser tests compiled with Java 23, 24, 25 and 26.
 The VM, verifier and code generator are experimental. See the tracker for
 tested behaviour and outstanding work. The original project notes follow.
 

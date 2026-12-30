@@ -201,7 +201,7 @@ self.onmessage = async ({data}) => {
     try {
         let received = 0;
         const os = await makeBovineOS({
-            runtimeUrl: '.', wasmLocation: './bjvm_main.wasm', additionalRuntimeFiles: ['BridgeProbe.class'],
+            runtimeUrl: '.', wasmLocation: './bjvm_main.wasm', additionalRuntimeFiles: ['BridgeProbe.class', ...data.releases.map(n => 'Release' + n + '.class')],
             progress(bytes) {
                 equal(bytes >= received, true);
                 received = bytes;
@@ -210,6 +210,10 @@ self.onmessage = async ({data}) => {
         equal(received, data.runtimeBytes);
         const vm = os.makeVM({classpath: '/'});
         const Probe = vm.loadClass('BridgeProbe');
+        equal(await Probe.feature(), data.jdk);
+        for (const release of data.releases) {
+            equal(await vm.loadClass('Release' + release).sum(), release + 1);
+        }
         if (data.benchmark) {
             const result = await benchmark(Probe);
             vm.dispose();

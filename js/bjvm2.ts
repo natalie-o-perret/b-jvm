@@ -970,11 +970,15 @@ export class BovineVM<Classes> {
     }
 }
 
-const runtimeFilesList = `jdk23/lib/modules
-jdk23/lib/security/default.policy
-jdk23/conf/security/java.security
-jdk23/conf/security/java.policy
-jdk23.jar`.split('\n');
+// Native field layouts are compiled against a specific java.base release.
+// Keep each image at a distinct URL, including its version-specific policies.
+function runtimeFilesFor(version: number): string[] {
+    if (version !== 23 && version !== 27) throw new Error("Unsupported JDK image " + version);
+    const home = "jdk" + version;
+    const files = [home + "/lib/modules", home + "/conf/security/java.security", home + ".jar"];
+    if (version === 23) files.push(home + "/lib/security/default.policy", home + "/conf/security/java.policy");
+    return files;
+}
 
 const TOTAL_BYTES = 1 << 26;
 
@@ -987,7 +991,7 @@ export async function makeBovineOS(options: BovineOSOptions): Promise<BovineOS> 
     const runtimeUrl = options.runtimeUrl;
     const runtimeFiles = options.additionalRuntimeFiles;
 
-    const modulePromise = MainModuleFactory({
+    const module = await MainModuleFactory({
         locateFile: (path: string) => {
             if (path.endsWith(".wasm") && wasmUrl) {
                 return wasmUrl;
@@ -997,7 +1001,8 @@ export async function makeBovineOS(options: BovineOSOptions): Promise<BovineOS> 
     });
 
     let totalLoaded = 0;
-    const filesNeeded = [...runtimeFilesList, ...runtimeFiles];
+    const version = module._ffi_jdk_version?.() ?? 23; // Older builds only support the 23 image.
+    const filesNeeded = [...runtimeFilesFor(version), ...runtimeFiles];
     // Spawn fetch requests
     const requests = filesNeeded.map(async (file) => {
         const response = await fetch(`${runtimeUrl}/${file}`, options.fetchParams ?? {
@@ -1025,7 +1030,7 @@ export async function makeBovineOS(options: BovineOSOptions): Promise<BovineOS> 
         return {file, data: new Uint8Array(await body.arrayBuffer())};
     });
 
-    const [results, module] = await Promise.all([Promise.all(requests), modulePromise]);
+    const results = await Promise.all(requests);
 
     let existingFolders: Set<string> = new Set();
     let existingFiles: Set<string> = new Set();

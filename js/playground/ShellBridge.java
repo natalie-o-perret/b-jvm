@@ -11,7 +11,6 @@ public final class ShellBridge {
         try {
             if (shell == null) {
                 Thread.currentThread().setContextClassLoader(ClassLoader.getSystemClassLoader());
-                System.setProperty("java.vm.specification.version", "23");
                 shell = JShell.builder().executionEngine(new LocalExecutionControlProvider(), Map.of()).build();
             }
             boolean ok = true;
