@@ -75,10 +75,10 @@ static void enumerate_reflection_roots(gc_ctx *ctx, classdesc *desc) {
     array = array->array_type;
   }
 
-  // Push all the method mirrors
+  // A method and its constructor mirror share a union slot. Forwarding it
+  // twice can mistake its new address for a different object in the old heap.
   for (int i = 0; i < desc->methods_count; ++i) {
     PUSH_ROOT(&desc->methods[i].reflection_method);
-    PUSH_ROOT(&desc->methods[i].reflection_ctor);
   }
 
   // Push all the field mirrors

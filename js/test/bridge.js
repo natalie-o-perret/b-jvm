@@ -14,6 +14,19 @@ function throws(call, pattern) {
 }
 
 async function check(vm, Probe) {
+    // The failed initializer must reach JS once. No stale exception may
+    // leak into the next call or masquerade as a successful class load.
+    for (const kind of ['ExceptionInInitializerError', 'NoClassDefFoundError']) {
+        let failed = false;
+        try { vm.loadClass('BridgeProbe$Broken'); }
+        catch (error) {
+            equal(error.constructor.name, 'java/lang/' + kind);
+            error.drop();
+            failed = true;
+        }
+        equal(failed, true);
+        equal(await Probe.plusOne(41), 42);
+    }
     equal(await Probe.select(1), 'int');
     equal(await Probe.select(1n), 'long');
     equal(await Probe.select(2 ** 32), 'long');
@@ -132,6 +145,7 @@ async function checkDisposal(os, vm, Probe) {
     throws(() => os.makeVM({classpath: '/missing.jar'}), /missing\.jar/);
     throws(() => os.makeVM({classpath: '/x\0y'}), /NUL/);
     throws(() => os.makeVM({classpath: '/', heapSize: -1}), /heap size/);
+    throws(() => os.makeVM({classpath: '/', heapSize: 1}), /Out of memory|java\/lang\/Class/);
     // A long prefix must not hide a missing JAR after a fixed path buffer.
     throws(() => os.makeVM({classpath: 'a'.repeat(1100) + '::/late.jar'}), /late\.jar/);
     const peer = os.makeVM({classpath: '/'});
@@ -155,6 +169,7 @@ async function checkDisposal(os, vm, Probe) {
     throws(() => thread.createString('x'), /disposed/);
     throws(() => vm.loadClass('BridgeProbe'), /disposed/);
     throws(() => vm.createThread(), /disposed/);
+    throws(() => vm.setJitEnabled(true), /disposed/);
     throws(() => stale.get(0), /disposed/);
     throws(() => Probe.plusOne(7), /disposed/);
     stale.drop();
@@ -188,29 +203,133 @@ async function checkDisposal(os, vm, Probe) {
 
     // Callback slots must be reusable across repeated create/dispose cycles.
     const length = os._module.wasmTable.length;
-    for (let i = 0; i < 3; ++i) {
-        const next = os.makeVM({classpath: '/'});
+    for (const jit of [false, true, undefined]) {
+        const next = os.makeVM({classpath: '/', jit});
         const Next = next.loadClass('BridgeProbe');
+        next.setJitEnabled(!jit);
         equal(await Next.plusOne(7), 8);
         next.dispose();
         equal(os._module.wasmTable.length, length);
     }
 }
 
+async function checkJitPolicy(os, warmed, expected) {
+    const module = os._module;
+    for (const jit of [false, true]) {
+        const peer = os.makeVM({classpath: '/', jit});
+        try {
+            const Probe = peer.loadClass('BridgeProbe');
+            for (let i = 0; i < 20; ++i) equal(await Probe.plusOne(i), i + 1);
+            // Both the original and a later thread must use this VM's policy.
+            for (const thread of [peer.getActiveThread(), peer.createThread()]) {
+                peer.setActiveThread(thread);
+                const before = module._bjvm_jit_entries();
+                equal(await Probe.plusOne(41), 42);
+                equal(module._bjvm_jit_entries() - before, Number(jit));
+            }
+            // Disabling an already compiled method must bypass its cached entry.
+            peer.setJitEnabled(false);
+            const before = module._bjvm_jit_entries();
+            equal(await Probe.plusOne(41), 42);
+            equal(module._bjvm_jit_entries(), before);
+            // A sibling created without the option must still use its compiled code.
+            equal(await warmed.localHandler(), expected);
+            equal(module._bjvm_jit_entries() - before, 1);
+            peer.setJitEnabled(true);
+            // A cold VM still needs warmup. A cached method can enter immediately.
+            if (!jit) for (let i = 0; i < 20; ++i) equal(await Probe.plusOne(i), i + 1);
+            const enabled = module._bjvm_jit_entries();
+            equal(await Probe.plusOne(41), 42);
+            equal(module._bjvm_jit_entries() - enabled, 1);
+        } finally {
+            peer.dispose();
+        }
+    }
+    const loops = os.makeVM({classpath: '/', jit: false, jitLoopsOnly: true});
+    try {
+        const Probe = loops.loadClass('BridgeProbe');
+        loops.setJitEnabled(true);
+        for (let i = 0; i < 20; ++i) {
+            equal(await Probe.plusOne(i), i + 1);
+            equal(await Probe.sumPrimesBelow(10), 17);
+        }
+        const before = module._bjvm_jit_entries();
+        equal(await Probe.plusOne(41), 42);
+        equal(module._bjvm_jit_entries(), before);
+        equal(await Probe.sumPrimesBelow(10), 17);
+        equal(module._bjvm_jit_entries() - before, 1);
+        loops.setJitEnabled(false);
+        equal(await Probe.sumPrimesBelow(10), 17);
+        equal(module._bjvm_jit_entries() - before, 1);
+    } finally {
+        loops.dispose();
+    }
+    console.log('Passed per-VM JIT settings across sibling VMs and threads');
+}
+
+async function checkDeopt(vm, os, reference) {
+    const module = os._module;
+    if (!module._bjvm_jit_entries) throw new Error('--jit needs -DBJVM_ENABLE_JIT=ON');
+    const Deopt = vm.loadClass('DeoptProbe');
+    await Deopt.warm();
+    // A correct result alone could come from a purely interpreted execution.
+    // Measure each individual call after warmup, including the exception path.
+    equal(reference.length, 16);
+    for (const [id, expected] of reference.entries()) {
+        const before = module._bjvm_jit_entries();
+        const resumes = module._bjvm_jit_resumes();
+        const exceptions = module._bjvm_jit_exceptions();
+        const value = id === 15 ? await Deopt.localHandler() : await Deopt.probe(id);
+        const entered = module._bjvm_jit_entries() - before;
+        const resumed = module._bjvm_jit_resumes() - resumes;
+        const threw = module._bjvm_jit_exceptions() - exceptions;
+        if (value !== expected || entered < 1 || resumed !== Number(id > 0 && id < 12) || threw !== Number(id >= 12))
+            throw new Error(`DeoptProbe ${id}: got ${value}, expected ${expected}, entered ${entered}, resumed ${resumed}, threw ${threw}`);
+    }
+    const before = module._bjvm_jit_entries();
+    const count = 12288;
+    equal(await Deopt.stress(count), count);
+    equal(module._bjvm_jit_entries() - before, count);
+    console.log(`Passed ${reference.length} compiled frame checks against Java and ${count} JIT allocations`);
+    await checkJitPolicy(os, Deopt, reference[15]);
+}
+
 self.onmessage = async ({data}) => {
     try {
         let received = 0;
         const os = await makeBovineOS({
-            runtimeUrl: '.', wasmLocation: './bjvm_main.wasm', additionalRuntimeFiles: ['BridgeProbe.class', ...data.releases.map(n => 'Release' + n + '.class')],
+            runtimeUrl: '.', wasmLocation: './bjvm_main.wasm',
+            additionalRuntimeFiles: ['BridgeProbe.class', ...data.releases.map(n => 'Release' + n + '.class'), ...data.extraFiles],
             progress(bytes) {
                 equal(bytes >= received, true);
                 received = bytes;
             }
         });
         equal(received, data.runtimeBytes);
+        // A syntactically valid but empty boot JAR must fail in this VM
+        // only. Restore the image and start again in the very same worker.
+        if (!data.benchmark) {
+            const path = 'jdk' + data.jdk + '.jar';
+            const original = os.FS.readFile(path);
+            const emptyJar = new Uint8Array(22);
+            emptyJar.set([80, 75, 5, 6]);
+            os.FS.unlink(path);
+            os.FS.writeFile(path, emptyJar);
+            try {
+                throws(() => os.makeVM({classpath: '/'}), /Cannot start VM at java\/lang\/Class/);
+            } finally {
+                os.FS.unlink(path);
+                os.FS.writeFile(path, original);
+            }
+        }
         const vm = os.makeVM({classpath: '/'});
         const Probe = vm.loadClass('BridgeProbe');
         equal(await Probe.feature(), data.jdk);
+        if (data.extraFiles.includes('ModuleProbe.class')) {
+            equal(await vm.loadClass('ModuleProbe').run(), true);
+            console.log('Passed module access and layer checks');
+        }
+        if (data.jitReference) await checkDeopt(vm, os, data.jitReference);
         for (const release of data.releases) {
             equal(await vm.loadClass('Release' + release).sum(), release + 1);
         }

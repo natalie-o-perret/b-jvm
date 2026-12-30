@@ -10,6 +10,9 @@
 #include "analysis.h"
 #include "bjvm.h"
 #include "classfile.h"
+#if BJVM_ENABLE_JIT && defined(EMSCRIPTEN)
+#include "dumb_jit.h"
+#endif
 #include "util.h"
 
 static type_kind kind_to_representable_kind(type_kind kind) {
@@ -57,7 +60,13 @@ char type_kind_to_char(type_kind kind) {
   return "ZCFDBSIJVL"[kind];
 }
 
-static void free_method(cp_method *method) { free_code_analysis(method->code_analysis); }
+static void free_method(cp_method *method) {
+#if BJVM_ENABLE_JIT && defined(EMSCRIPTEN)
+  if (method->jit_entry)
+    free_dumb_jit_result(method->jit_entry);
+#endif
+  free_code_analysis(method->code_analysis);
+}
 
 void free_classfile(classdesc cf) {
   for (int i = 0; i < cf.methods_count; ++i)
@@ -145,6 +154,7 @@ static cf_byteslice reader_get_slice(cf_byteslice *reader, size_t len, const cha
 
 typedef struct {
   constant_pool *cp;
+  classdesc *referrer;
   arena *arena;
   int current_code_max_pc;
   void *temp_allocation;
@@ -259,7 +269,8 @@ static cp_entry parse_constant_pool_entry(cf_byteslice *reader, classfile_parse_
     u16 index = reader_next_u16(reader, "class index");
     return (cp_entry){
         .kind = entry_kind,
-        .class_info = {.name = skip_linking ? null_str() : checked_get_utf8(ctx->cp, index, "class info name")}};
+        .class_info = {.name = skip_linking ? null_str() : checked_get_utf8(ctx->cp, index, "class info name"),
+                       .referrer = ctx->referrer}};
   }
 
   case CONSTANT_Fieldref:
@@ -1635,7 +1646,7 @@ parse_result_t parse_classfile(const u8 *bytes, size_t len, classdesc *result, h
   cf_byteslice reader = {.bytes = bytes, .len = len};
   classdesc *cf = result;
   arena_init(&cf->arena);
-  classfile_parse_ctx ctx = {.arena = &cf->arena, .cp = nullptr};
+  classfile_parse_ctx ctx = {.arena = &cf->arena, .cp = nullptr, .referrer = cf};
 
   if (setjmp(format_error_jmp_buf)) {
     arena_uninit(&cf->arena);

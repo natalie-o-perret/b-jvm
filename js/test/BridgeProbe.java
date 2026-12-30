@@ -1,4 +1,8 @@
 public class BridgeProbe {
+    public static class Broken {
+        static int value = Integer.parseInt("broken");
+    }
+
     private final String kind;
 
     public BridgeProbe(int value) { kind = "int"; }

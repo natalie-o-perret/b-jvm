@@ -1,5 +1,5 @@
 import {execFileSync, spawnSync} from 'node:child_process';
-import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {gzipSync} from 'node:zlib';
@@ -21,6 +21,14 @@ const files = new Map([['/', Buffer.from('<!doctype html><title>Bovine test</tit
 const tmp = mkdtempSync(join(tmpdir(), 'bovine-test-'));
 let browser, server;
 try {
+    const extraFiles = [];
+    let jitReference;
+    if (process.argv.includes('--jit')) {
+        execFileSync('javac', ['--release', '17', '-d', tmp, join(root, 'test/jit/DeoptProbe.java')], {stdio: 'inherit'});
+        extraFiles.push('DeoptProbe.class');
+        files.set('/DeoptProbe.class', readFileSync(join(tmp, 'DeoptProbe.class')));
+        jitReference = execFileSync('java', ['-cp', tmp, 'DeoptProbe'], {encoding: 'utf8'}).trim().split(/\s+/).map(Number);
+    }
     execFileSync('javac', ['--release', '17', '-d', tmp, join(here, 'BridgeProbe.java')], {stdio: 'inherit'});
     const bundle = await build({
         entryPoints: [join(here, 'bridge.js')],
@@ -31,7 +39,25 @@ try {
     });
     files.set('/bridge.js', bundle.outputFiles[0].contents);
     files.set('/BridgeProbe.class', readFileSync(join(tmp, 'BridgeProbe.class')));
+    extraFiles.push('BridgeProbe$Broken.class');
+    files.set('/BridgeProbe$Broken.class', readFileSync(join(tmp, 'BridgeProbe$Broken.class')));
     files.set('/bjvm_main.wasm', readFileSync(join(output, 'bjvm_main.wasm')));
+    if (process.argv.includes('--modules')) {
+        const src = join(root, 'test/modules');
+        execFileSync('javac', ['--release', '17', '-d', join(tmp, 'payload'),
+            join(src, 'provider/Target.java'), join(src, 'client/Access.java')], {stdio: 'inherit'});
+        // Allow compilation of a forbidden reference. Neither runtime gets this export.
+        execFileSync('javac', ['-source', '17', '-target', '17', '-Xlint:-options',
+            '--add-exports', 'java.base/jdk.internal.loader=ALL-UNNAMED',
+            '-d', tmp, join(src, 'ModuleProbe.java')], {stdio: 'inherit'});
+        const expected = execFileSync('java', ['-cp', '.', 'ModuleProbe'], {cwd: tmp, encoding: 'utf8'});
+        if (expected.trim() !== 'true') throw new Error('Reference JDK failed the module probe');
+        for (const path of readdirSync(tmp, {recursive: true})) {
+            if (!path.endsWith('.class') || !(path.startsWith('ModuleProbe') || path.startsWith('payload/'))) continue;
+            files.set('/' + path, readFileSync(join(tmp, path)));
+            extraFiles.push(path);
+        }
+    }
     const releases = [];
     if (jdk === 27 && !benchmark) {
         for (let release = 23; release <= jdk; release++) {
@@ -83,7 +109,7 @@ try {
         worker.onerror = e => reject(new Error(e.message));
         setTimeout(() => reject(new Error('Bridge test timed out')), 60000);
         worker.postMessage(options);
-    }), {benchmark, runtimeBytes, jdk, releases});
+    }), {benchmark, runtimeBytes, jdk, releases, extraFiles, jitReference});
     if (result.error) throw new Error(result.error);
     const revision = spawnSync('git', ['describe', '--always', '--dirty'], {cwd: root, encoding: 'utf8'});
     console.log(JSON.stringify({

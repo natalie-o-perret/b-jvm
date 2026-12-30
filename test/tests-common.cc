@@ -248,6 +248,11 @@ ScheduledTestCaseResult run_scheduled_test_case(std::string classpath, bool capt
   vm->scheduler = &scheduler;
 
   vm_thread *thread = create_main_thread(vm, default_thread_options());
+  if (!thread) {
+    rr_scheduler_uninit(&scheduler);
+    free_vm(vm);
+    throw std::runtime_error("VM bootstrap failed: " + result.stderr_);
+  }
 
   slice m{.chars = (char *)main_class.c_str(), .len = static_cast<u16>(main_class.size())};
 

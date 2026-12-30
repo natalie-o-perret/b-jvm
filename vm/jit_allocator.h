@@ -7,6 +7,7 @@
 
 // Service to allocate executable memory for JIT code.
 
-void initialize_jit_arena();
+// Returns -1 on allocation failure, leaving errno set by mmap.
+int initialize_jit_arena(void);
 
 #endif // JIT_ALLOCATOR_H

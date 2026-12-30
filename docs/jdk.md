@@ -38,4 +38,4 @@ A runtime image and an application's bytecode target are separate choices. The t
 
 The generator reads class files directly from the selected bootstrap JAR. This lets maintainers compare the structs in `vm/natives_gen.h` with the JDK before starting the VM. The two builds account for changes to Class, Thread, CallSite, ConstantPool and reflection objects. The loader selects versioned asset paths from the Wasm export. The 27 image omits the retired security policy files.
 
-Only use trusted code. This is an experimental interpreter with incomplete verification, module access checks and platform natives. It does not implement virtual thread continuations. The smoke tests are not a Java compatibility certification. Review the [remaining work](issues.md#still-partial) before relying on additional JDK APIs.
+Only use trusted code. This is an experimental interpreter with incomplete verification and platform natives. It does not implement virtual thread continuations. The smoke tests are not a Java compatibility certification. Review the [scope and limits](issues.md#scope-and-limits) before relying on additional JDK APIs.

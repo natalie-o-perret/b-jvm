@@ -5,12 +5,20 @@
 #ifndef MODULES_H
 #define MODULES_H
 
+#include "bjvm.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#include <adt.h>
-#include <util.h>
+typedef enum { EXPORT_TO_MODULE, EXPORT_EVERYONE, EXPORT_ALL_UNNAMED } export_scope;
+
+void free_module(void *entry);
+module *module_for_mirror(vm_thread *thread, object mirror);
+void module_add_reads(module *from, module *to);
+void module_add_exports(module *from, slice package, export_scope scope, module *to);
+slice class_package(slice name);
+int check_class_access(vm_thread *thread, classdesc *caller, classdesc *target);
 
 typedef enum {
   MODULE_NORMAL,

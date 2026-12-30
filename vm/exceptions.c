@@ -16,40 +16,43 @@ void raise_exception_object(vm_thread *thread, object obj) {
       T->method = frame->method;
     }
   }
-  thread->current_exception = obj;
-
 #undef T
 }
 
-[[noreturn]] static void vm_exception_was_not_initialized(slice name) {
-  fprintf(stderr, "VM-generated exceptions should be initialised at VM boot\n");
-  fprintf(stderr, "Raising exception of type %.*s\n", fmt_slice(name));
-  abort();
-}
-
+// A second failure while reporting an exception must not replace the first
+// one or recursively invoke the missing exception class.
 int raise_vm_exception(vm_thread *thread, const slice exception_name, slice msg_utf8) {
-  classdesc *classdesc = bootstrap_lookup_class(thread, exception_name);
-  DCHECK(!thread->current_exception);
-  if (unlikely(classdesc->state != CD_STATE_INITIALIZED)) {
-    vm_exception_was_not_initialized(exception_name);
+  if (thread->current_exception)
+    return -1;
+  classdesc *type = bootstrap_lookup_class_impl(thread, exception_name, false);
+  if (thread->current_exception)
+    return -1;
+  if (unlikely(!type || type->state != CD_STATE_INITIALIZED)) {
+    if (!thread->vm->_cached_classdescs) {
+      char diagnostic[320];
+      snprintf(diagnostic, sizeof(diagnostic), "Cannot raise %.*s during bootstrap", fmt_slice(exception_name));
+      thread->vm->startup_failed = true;
+      vm_report_error(thread->vm, diagnostic);
+      return -1;
+    }
+    type = cached_classes(thread->vm)->internal_error;
+    msg_utf8 = exception_name;
   }
 
-  // Create the exception object
-  handle *handle = make_handle(thread, new_object(thread, classdesc));
-  if (msg_utf8.len > 0) {
-    // Call the constructor taking in a single String value
-    object msg = MakeJStringFromModifiedUTF8(thread, msg_utf8, false);
-    cp_method *method = method_lookup(classdesc, STR("<init>"), STR("(Ljava/lang/String;)V"), true, false);
-    call_interpreter_synchronous(thread, method, (stack_value[]){{.obj = handle->obj}, {.obj = msg}});
-  } else {
-    // Call the constructor taking in no arguments
-    cp_method *method = method_lookup(classdesc, STR("<init>"), STR("()V"), true, false);
-    call_interpreter_synchronous(thread, method, (stack_value[]){{.obj = handle->obj}});
+  object exception = new_object(thread, type);
+  if (!exception)
+    return -1;
+  handle *root = make_handle(thread, exception);
+  slice signature = msg_utf8.len ? STR("(Ljava/lang/String;)V") : STR("()V");
+  cp_method *ctor = method_lookup(type, STR("<init>"), signature, false, false);
+  if (ctor) {
+    object msg = msg_utf8.len ? MakeJStringFromModifiedUTF8(thread, msg_utf8, false) : nullptr;
+    if (!thread->current_exception)
+      call_interpreter_synchronous(thread, ctor, (stack_value[]){{.obj = root->obj}, {.obj = msg}});
   }
-
   if (!thread->current_exception)
-    raise_exception_object(thread, handle->obj);
-  drop_handle(thread, handle);
+    raise_exception_object(thread, root->obj);
+  drop_handle(thread, root);
   return 0;
 }
 
@@ -62,9 +65,6 @@ void raise_div0_arithmetic_exception(vm_thread *thread) {
 }
 
 void raise_unsatisfied_link_error(vm_thread *thread, const cp_method *method) {
-  // Useful for now as we have a ton of natives to implement. We'll remove it long term.
-  printf("Unsatisfied link error %.*s on %.*s\n", fmt_slice(method->name), fmt_slice(method->my_class->name));
-
   INIT_STACK_STRING(err, 1000);
   INIT_STACK_STRING(class_name, 1000);
   exchange_slashes_and_dots(&class_name, method->my_class->name);

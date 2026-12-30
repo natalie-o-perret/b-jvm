@@ -4,6 +4,7 @@ import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
+import {runFrames} from './frames.mjs'
 
 const classfiles = process.argv.includes('--classfiles')
 const output = process.argv.slice(2).find(arg => arg !== '--classfiles')
@@ -15,9 +16,10 @@ try {
   writeFileSync(join(tmp, 'config.h'), config.replace(/#cmakedefine01 (\w+)/g,
     (_, key) => `#define ${key} ${Number(enabled.has(key))}`))
   const emit = join(tmp, 'emit')
-  if (classfiles) {
-    execFileSync('javac', ['--release', '17', '-d', tmp, 'test/jit/JitProbe.java'], {cwd: root, stdio: 'inherit'})
-  }
+  const probes = classfiles ? ['JitProbe', 'DeoptProbe'] : []
+  if (classfiles)
+    execFileSync('javac', ['--release', '17', '-d', tmp, ...probes.map(n => 'test/jit/' + n + '.java')],
+                 {cwd: root, stdio: 'inherit'})
   execFileSync(process.env.CC || 'cc', [
     '-std=gnu23', '-I' + tmp, '-Ivm', '-Ivendor', '-ffunction-sections', '-fdata-sections',
     ...(process.env.SANITIZE ? ['-fsanitize=address,undefined', '-fno-sanitize-recover=all'] : []),
@@ -25,14 +27,13 @@ try {
     'test/jit/emit.c', 'vm/jit_order.c', 'vm/pretty_print.c', 'vm/wasm/wasm_utils.c', 'vm/adt.c', 'vendor/stb_ds.c',
     '-Wl,--gc-sections', '-lm', '-o', emit
   ], {cwd: root, stdio: 'inherit'})
-  const bytes = execFileSync(emit, classfiles ? [join(tmp, 'JitProbe.class')] : [], {stdio: ['ignore', 'pipe', 'inherit']})
+  const bytes = execFileSync(emit, probes.map(n => join(tmp, n + '.class')), {stdio: ['ignore', 'pipe', 'inherit']})
   if (output) writeFileSync(output, bytes)
   const module = new WebAssembly.Module(bytes)
-  const {exports: f} = new WebAssembly.Instance(module, {
-    env2: {memory: new WebAssembly.Memory({initial: 1}),
-           table: new WebAssembly.Table({initial: 1, element: 'anyfunc'})},
-    env: {wasm_runtime_throw_div0: assert.fail, wasm_runtime_drem: (x, y) => x % y}
-  })
+  const scanInputs = [-100, -1, 0, 1, 3, 5, 32, 91, 771]
+  const scan = classfiles && execFileSync('java', ['-cp', tmp, 'DeoptProbe', ...scanInputs.map(String)],
+    {encoding: 'utf8'}).trim().split(/\s+/).map(Number)
+  const f = runFrames(module, classfiles && scanInputs.map((n, i) => [n, scan[i]]))
   if (classfiles) {
     const inputs = [-1, 0, 1, 2, 20, 100000]
     const reference = execFileSync('java', ['-cp', tmp, 'JitProbe', ...inputs.map(String)], {encoding: 'utf8'})

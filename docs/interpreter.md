@@ -89,10 +89,48 @@ thread, frame, instruction pointer, fuel, stack cursor and typed carriers.
   index or a suspension sentinel. The outer loop checks suspension, stack
   ownership and the pending exception before treating the value as a result.
 
-Wasm dispatch and the experimental method JIT are separate. The interpreter
-itself is compiled to Wasm for the browser. In this revision `attempt_jit`
-returns before compiling a hot method. [Standalone backend checks](../test/jit/README.md)
-exercise method generation independently.
+### Compiled frame entry and deoptimisation
+
+The browser runs the interpreter as Wasm. Emscripten builds can additionally
+enable the experimental method compiler with `-DBJVM_ENABLE_JIT=ON`.
+`makeVM({classpath: '/', jit: false})` disables compilation and entry into
+compiled code for that VM. The bridge sets the flag before creating the first
+thread. Each thread checks its own VM's flag before counting calls or using
+a cached entry. The default follows the build setting. To switch during a
+session, call `vm.setJitEnabled(enabled)`. The current frame continues as
+it was. Disabling bypasses cached methods and pauses warmup. Re-enabling
+allows reuse of those methods on the next entry.
+
+The optional `jitLoopsOnly: true` creation policy scans each hot method once.
+It looks for a backward branch spanning primitive addition, subtraction,
+multiplication, division or remainder. An index increment alone does not
+qualify. This is a cheap filter for workloads with many small forwarding
+methods. It cannot prove how often a branch executes.
+
+`try_compiled_frame` only enters a fresh Java frame at PC zero. Suspension,
+single stepping and pending exceptions bypass compilation. On the 16th eligible
+entry the VM can compile an application method in an unnamed module. It skips
+platform methods, constructors, class initialisers and synchronised methods.
+[The compiler](../vm/dumb_jit.c) bounds each method to 1,024 decoded
+instructions and 32,768 instruction-slot pairs. Rejected methods stay
+interpreted.
+
+A compiled method borrows the active interpreter frame. Its entry receives
+the thread, locals, operand stack and address of the 16-bit PC. It spills
+the incoming state before an allocating helper and reloads references after
+success because a collection can move their targets.
+
+| Status | Next step |
+| --- | --- |
+| `JIT_RETURN` | Complete the frame. A non-void result is in operand slot zero. |
+| `JIT_RESUME` | Resume the interpreter **at** the saved instruction with its original operands. Side effects before that instruction have already happened. |
+| `JIT_EXCEPTION` | The helper raised an exception. Search handlers at the saved PC without executing the helper again. |
+
+Invocations, monitor operations, unsupported bytecodes, failed null or bounds
+checks and zero integer divisors transfer control before the operation. Loops
+also transfer control when the backedge budget runs out. The interpreter then
+owns the remainder of that frame. [The JIT tests](../test/jit/README.md)
+check the frame state in Node and exercise resumption in Chromium.
 
 ## When the interpreter publishes state
 
@@ -202,8 +240,9 @@ re-enters directly.
    `test/test_files` and a matching `run_test_case` assertion in
    [tests.cc](../test/tests.cc). For a suspension, check both immediate and
    repeated pending outcomes, then verify the side effect happened once.
-5. For a new operation that the experimental JIT cannot implement safely,
-   reject compilation and test the fallback independently.
+5. For an operation the JIT leaves to the interpreter, test the saved PC,
+   incoming stack, locals and any earlier effects. Reject the whole method
+   if it cannot be resumed safely.
 
 ### Focused checks
 

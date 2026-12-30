@@ -424,6 +424,9 @@ typedef struct vm {
   // Bootstrap class loader will look for classes here. The application classpath (i.e., the stuff after -cp) is
   // the "application classpath" below.
   classpath bootstrap_classpath;
+#if BJVM_JDK_VERSION == 23
+  mapped_jar *legacy_runtime_jar; // borrowed from bootstrap_classpath, excludes application entries
+#endif
 
   // Passed to the system classloader via the system property "java.class.path"
   heap_string application_classpath;
@@ -491,6 +494,13 @@ typedef struct vm {
   struct native_Reference *reference_pending_list; // for java/lang/ref/Reference implementation
 
   bool vm_initialized;
+  bool startup_failed;
+  bool module_system_ready;
+#if BJVM_ENABLE_JIT && defined(EMSCRIPTEN)
+  // Zero-initialised VMs use the build default. Applies to every thread.
+  bool jit_disabled;
+  bool jit_loops_only;
+#endif
   void *scheduler; // rr_scheduler or null
   void *debugger;  // standard_debugger or null
 } vm;
@@ -507,7 +517,10 @@ typedef struct module {
   // Pointer to the java.lang.Module object corresponding to this Module
   obj_header *reflection_object;
 
-  // TODO add exports, imports, yada yada
+  // Edges use loader-owned native descriptors, never movable heap pointers.
+  bool named, open, reads_all_unnamed;
+  struct module **reads;
+  string_hash_table exports;
 } module;
 
 module *define_module(vm *vm, classloader *cl, slice module_name, obj_header *mirror);
@@ -726,6 +739,8 @@ typedef struct {
 } thread_options;
 
 thread_options default_thread_options();
+void vm_report_error(vm *machine, const char *message);
+// Returns null and reports a diagnostic on failure. Dispose a VM that failed boot.
 vm_thread *create_main_thread(vm *vm, thread_options options);
 vm_thread *create_vm_thread(vm *vm, vm_thread *creator_thread, struct native_Thread *thread_obj,
                             thread_options options); // wraps a Thread obj

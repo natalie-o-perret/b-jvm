@@ -62,14 +62,30 @@ Message me on Discord if you are interested in collaborating: forevermilk#0001. 
 
 ## Notes to self
 
-### JITing to WebAssembly
+### Experimental WebAssembly JIT
 
-- General method signature: `return_t (*compiled)(bjvm_thread *thread, bjvm_cp_method *method, ...args)`
-- Generated on the fly for each argument types/return type combination
-- Trampolines between interpreter and JIT code (either pre-generated or generated at runtime)
-- Method is responsible for setting up its own stack frame and in the case of de-opt or interruption, generating all interpreter stack frames
-- Methods which are not compiled will have a generated implementation that delegates appropriately to the interpreter
+Rebuild from source with `-DBJVM_ENABLE_JIT=ON` to try the compiler in an
+Emscripten build. The default is off. After 16 entries the VM attempts to
+compile eligible application methods in unnamed modules. Constructors,
+class initialisers and synchronised methods stay in the interpreter.
 
+In a JIT build, `os.makeVM({classpath: '/'})` and
+`os.makeVM({classpath: '/', jit: true})` both allow compilation. Pass
+`jit: false` to start that VM in the interpreter. Call
+`vm.setJitEnabled(true)` or `vm.setJitEnabled(false)` to change the setting
+without restarting the session. It takes effect on subsequent method entries
+across all threads of that VM. Other VMs in the same worker keep their
+settings. An interpreter-only build always runs interpreted code.
+
+For code with many small functions, set `jitLoopsOnly: true` at VM
+creation to limit compilation to methods with primitive arithmetic inside
+a backwards branch. This policy survives switching the JIT off and on.
+
+Compiled code uses the interpreter's frame. It saves live references before
+calling an allocating helper and reloads them after collection. When a guard
+fails, the interpreter resumes at the saved instruction. Java exceptions
+use the usual handler lookup. See the [build steps](docs/issues.md#reproduce)
+and [frame tests](test/jit/README.md).
 
 ### Useful
 

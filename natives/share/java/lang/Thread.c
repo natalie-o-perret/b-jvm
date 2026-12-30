@@ -1,3 +1,4 @@
+#include <exceptions.h>
 #include <monitors.h>
 #include <natives-dsl.h>
 #include <roundrobin_scheduler.h>
@@ -44,11 +45,16 @@ DECLARE_NATIVE("java/lang", Thread, holdsLock, "(Ljava/lang/Object;)Z") {
 
 DECLARE_NATIVE("java/lang", Thread, start0, "()V") {
   rr_scheduler *scheduler = thread->vm->scheduler;
-  if (!scheduler)
-    return value_null(); // TODO throw error instead
+  if (!scheduler) {
+    raise_vm_exception(thread, STR("java/lang/IllegalStateException"), STR("VM thread scheduler is unavailable"));
+    return value_null();
+  }
 
 #define this_thread ((struct native_Thread *)obj->obj)
   vm_thread *wrapped_thread = create_vm_thread(thread->vm, thread, this_thread, default_thread_options());
+
+  if (!wrapped_thread)
+    return value_null();
 
   cp_method *run = method_lookup(obj->obj->descriptor, STR("run"), STR("()V"), true, false);
   stack_value argz[1] = {{.obj = obj->obj}};

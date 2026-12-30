@@ -29,6 +29,16 @@ vm *ffi_create_vm(const char *classpath, size_t heap_size, write_bytes stdout_, 
   return vm;
 }
 
+// Keep the same bridge API in interpreter-only builds.
+EMSCRIPTEN_KEEPALIVE
+void ffi_set_jit_enabled([[maybe_unused]] vm *machine, [[maybe_unused]] bool enabled,
+                         [[maybe_unused]] bool loops_only) {
+#if BJVM_ENABLE_JIT
+  machine->jit_disabled = !enabled;
+  machine->jit_loops_only = loops_only;
+#endif
+}
+
 EMSCRIPTEN_KEEPALIVE
 vm_thread *ffi_create_thread(vm *vm) {
   vm_thread *thr = create_main_thread(vm, default_thread_options());
@@ -42,7 +52,8 @@ classdesc *ffi_get_class(vm_thread *thr, const char *name) {
     return nullptr;
   initialize_class_t ctx = {.args = {thr, clazz}};
   future_t fut = initialize_class(&ctx);
-  DCHECK(fut.status == FUTURE_READY);
+  if (fut.status != FUTURE_READY || ctx._result || thr->current_exception)
+    return nullptr;
   return clazz;
 }
 
