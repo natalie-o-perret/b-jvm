@@ -279,15 +279,6 @@ DECLARE_NATIVE("java/lang/invoke", MethodHandleNatives, staticFieldOffset, "(Lja
   return (stack_value){.l = mn->vmindex};
 }
 
-DECLARE_NATIVE("java/lang/invoke", MethodHandleNatives, getMembers,
-               "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;ILjava/"
-               "lang/Class;I[Ljava/lang/invoke/MemberName;)I") {
-  DCHECK(argc == 7);
-  // defc, matchName, matchSig, matchFlags, lookupClass, totalCount, buf
-
-  return (stack_value){.i = 0};
-}
-
 DECLARE_NATIVE("java/lang/invoke", MethodHandleNatives, clearCallSiteContext,
                "(Ljava/lang/invoke/MethodHandleNatives$CallSiteContext;)V") {
   return value_null();

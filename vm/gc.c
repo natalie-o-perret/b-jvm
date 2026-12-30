@@ -207,6 +207,12 @@ static void major_gc_enumerate_gc_roots(gc_ctx *ctx) {
   for (int classloader_i = 0; classloader_i < arrlen(vm->active_classloaders); classloader_i++) {
     classloader *cl = vm->active_classloaders[classloader_i];
     PUSH_ROOT(&cl->java_mirror);
+    it = hash_table_get_iterator(&cl->modules);
+    module *mod;
+    while (hash_table_iterator_has_next(it, &key, &key_len, (void **)&mod)) {
+      PUSH_ROOT(&mod->reflection_object);
+      hash_table_iterator_next(&it);
+    }
     it = hash_table_get_iterator(&cl->loaded);
     classdesc *desc;
     while (hash_table_iterator_has_next(it, &key, &key_len, (void **)&desc)) {
@@ -226,14 +232,6 @@ static void major_gc_enumerate_gc_roots(gc_ctx *ctx) {
 
   // main thread group
   PUSH_ROOT(&vm->main_thread_group);
-
-  // Modules
-  it = hash_table_get_iterator(&vm->modules);
-  module *module;
-  while (hash_table_iterator_has_next(it, &key, &key_len, (void **)&module)) {
-    PUSH_ROOT(&module->reflection_object);
-    hash_table_iterator_next(&it);
-  }
 
   // Stack and local variables on active threads
   for (int thread_i = 0; thread_i < arrlen(vm->active_threads); ++thread_i) {

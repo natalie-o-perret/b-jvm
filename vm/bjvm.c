@@ -571,40 +571,47 @@ struct cached_classdescs *cached_classes(vm *vm) {
   return vm->_cached_classdescs;
 }
 
-module *module_for_name(vm *vm, slice name) {
+// The built-in loaders share the flat image. Child loaders keep their own
+// package namespaces even when defining classes of the same name.
+bool is_image_loader(obj_header *mirror) {
+  return !mirror || utf8_equals(mirror->descriptor->name, "jdk/internal/loader/ClassLoaders$AppClassLoader") ||
+         utf8_equals(mirror->descriptor->name, "jdk/internal/loader/ClassLoaders$PlatformClassLoader");
+}
+
+module *module_for_name(classloader *cl, slice name) {
   u32 end = name.len;
   while (end && name.chars[end - 1] != '/')
     --end;
-  return end ? hash_table_lookup(&vm->module_packages, name.chars, (int)end - 1) : nullptr;
+  return end ? hash_table_lookup(&cl->module_packages, name.chars, (int)end - 1) : nullptr;
 }
 
 // Some platform classes already have Class mirrors by the time the JDK
 // registers the boot layer. Repair these, along with any existing arrays.
-void bind_module_packages(vm *vm) {
-  hash_table_iterator it = hash_table_get_iterator(&vm->bootstrap_classloader->loaded);
+void bind_module_packages(classloader *cl) {
+  hash_table_iterator it = hash_table_get_iterator(&cl->loaded);
   char *key;
   size_t len;
   classdesc *cd;
   while (hash_table_iterator_has_next(it, &key, &len, (void **)&cd)) {
-    module *mod = module_for_name(vm, cd->name);
+    module *mod = module_for_name(cl, cd->name);
     if (mod && cd->module != mod)
       assign_module(cd, mod);
     hash_table_iterator_next(&it);
   }
 }
 
-module *define_module(vm *vm, slice module_name, obj_header *module_) {
+module *define_module(vm *vm, classloader *cl, slice module_name, obj_header *module_) {
   module *mod = calloc(1, sizeof(module));
   mod->reflection_object = module_;
-  (void)hash_table_insert(&vm->modules, module_name.chars, (int)module_name.len, mod);
-  if (utf8_equals(module_name, "java.base")) {
+  (void)hash_table_insert(&cl->modules, module_name.chars, (int)module_name.len, mod);
+  if (cl->is_bootstrap && utf8_equals(module_name, "java.base")) {
     existing_classes_are_javabase(vm, mod);
   }
   return mod;
 }
 
-module *get_module(vm *vm, slice module_name) {
-  return hash_table_lookup(&vm->modules, module_name.chars, (int)module_name.len);
+static module *get_module(classloader *cl, slice module_name) {
+  return hash_table_lookup(&cl->modules, module_name.chars, (int)module_name.len);
 }
 
 // A failed VM has no thread to carry a Java exception. Always report a
@@ -655,8 +662,6 @@ vm *create_vm(const vm_options options) {
   vm->natives = make_hash_table(free_native_entries, 0.75, 16);
   vm->interned_strings = make_hash_table(nullptr, 0.75, 16);
   vm->class_padding = make_hash_table(nullptr, 0.75, 16);
-  vm->modules = make_hash_table(free, 0.75, 16);
-  vm->module_packages = make_hash_table(nullptr, 0.75, 256);
   vm->main_thread_group = nullptr;
 
   vm->heap_used = 0;
@@ -743,8 +748,6 @@ void free_vm(vm *vm) {
   free_hash_table(vm->inchoate_classes);
   free_hash_table(vm->interned_strings);
   free_hash_table(vm->class_padding);
-  free_hash_table(vm->module_packages);
-  free_hash_table(vm->modules);
 
   if (vm->primitive_classes[0]) {
     for (int i = 0; i < 9; ++i) {
@@ -1369,20 +1372,16 @@ void class_circularity_error(vm_thread *thread, const classdesc *class) {
   raise_vm_exception(thread, STR("java/lang/ClassCircularityError"), message);
 }
 
-// NOLINTNEXTLINE(misc-no-recursion)
-module *get_unnamed_module(vm_thread *thread) {
-  vm *vm = thread->vm;
-  module *result = get_module(vm, STR("<unnamed>"));
-  if (result) {
+static module *get_unnamed_module(vm_thread *thread, classloader *cl) {
+  module *result = get_module(cl, STR("<unnamed>"));
+  if (result)
     return result;
-  }
-
-  obj_header *module = new_object(thread, cached_classes(vm)->module);
-  if (!module) {
-    return nullptr;
-  }
-  define_module(vm, STR("<unnamed>"), module);
-  return get_unnamed_module(thread);
+  // A custom loader's Class.getModule() must be identical to its Java
+  // getUnnamedModule(), even after delegation and a moving collection.
+  object mirror = cl->java_mirror ? ((struct native_ClassLoader *)cl->java_mirror)->unnamedModule : nullptr;
+  if (!mirror)
+    mirror = new_object(thread, cached_classes(thread->vm)->module);
+  return mirror ? define_module(thread->vm, cl, STR("<unnamed>"), mirror) : nullptr;
 }
 
 bool is_builtin_class(slice chars) {
@@ -1429,14 +1428,11 @@ int check_permitted_subclasses(vm_thread *thread, slice name, cp_class_info *sup
 // NOLINTNEXTLINE(misc-no-recursion)
 classdesc *define_class(vm_thread *thread, classloader *cl, slice chars, const u8 *classfile_bytes,
                         size_t classfile_len) {
-  // "First, the Java Virtual Machine determines whether it has already recorded that L is an initiating loader of a
-  // class or interface denoted by N. If so, this creation attempt is invalid and loading throws a LinkageError."
-  classdesc *existing = hash_table_lookup(&cl->initiating, chars.chars, (int)chars.len);
-  if (existing) {
-    raise_vm_exception(thread, STR("java/lang/LinkageError"), STR("Class already defined"));
-    return nullptr;
-  }
+  return define_named_class(thread, cl, chars, classfile_bytes, classfile_len, false);
+}
 
+classdesc *define_named_class(vm_thread *thread, classloader *cl, slice chars, const u8 *classfile_bytes,
+                              size_t classfile_len, bool hidden) {
   vm *vm = thread->vm;
   classdesc *class = calloc(1, sizeof(classdesc));
 
@@ -1451,6 +1447,19 @@ classdesc *define_class(vm_thread *thread, classloader *cl, slice chars, const u
     goto error_1;
   }
 
+  // defineClass permits a null name. In that case the declared name is the
+  // loader key, and duplicate checking must happen after reading this_class.
+  if (!chars.len)
+    chars = class->name;
+  if (!hidden && !utf8_equals_utf8(chars, class->name)) {
+    raise_vm_exception(thread, STR("java/lang/NoClassDefFoundError"), chars);
+    goto error_2;
+  }
+  if (hash_table_lookup(&cl->initiating, chars.chars, (int)chars.len)) {
+    raise_vm_exception(thread, STR("java/lang/LinkageError"), STR("Class already defined"));
+    goto error_2;
+  }
+
   // 3. If C has a direct superclass, the symbolic reference from C to its
   // direct superclass is resolved using the algorithm of §5.4.3.1.
   cp_class_info *super = class->super_class;
@@ -1463,8 +1472,6 @@ classdesc *define_class(vm_thread *thread, classloader *cl, slice chars, const u
 
     int status = resolve_class_impl(thread, class->super_class, cl);
     if (status) {
-      // Check whether the current exception is a ClassNotFoundException and
-      // if so, raise a NoClassDefFoundError TODO
       goto error_2;
     }
 
@@ -1484,8 +1491,6 @@ classdesc *define_class(vm_thread *thread, classloader *cl, slice chars, const u
 
     int status = resolve_class_impl(thread, class->interfaces[i], cl);
     if (status) {
-      // Check whether the current exception is a ClassNotFoundException and
-      // if so, raise a NoClassDefFoundError TODO
       goto error_2;
     }
 
@@ -1522,13 +1527,13 @@ classdesc *define_class(vm_thread *thread, classloader *cl, slice chars, const u
   class->classloader = cl;
   class->self->classdesc = class;
 
-  module *owner = cl == vm->bootstrap_classloader ? module_for_name(vm, chars) : nullptr;
+  module *owner = module_for_name(cl, chars);
   if (owner)
     class->module = owner;
   else if (cl == vm->bootstrap_classloader && is_builtin_class(chars))
-    class->module = get_module(vm, STR("java.base"));
+    class->module = get_module(cl, STR("java.base"));
   else
-    class->module = get_unnamed_module(thread);
+    class->module = get_unnamed_module(thread, cl);
 
   // "The Java Virtual Machine marks C as having L as its defining class loader and records that L is an initiating
   // loader of C."
@@ -2015,6 +2020,18 @@ int resolve_class_impl(vm_thread *thread, cp_class_info *info, classloader *load
 
   if (!info->classdesc) {
     DCHECK(thread->current_exception);
+    // JVMS 5.3.5 and 5.4.3.1. Only a symbolic reference wraps a failed
+    // loader lookup. A direct Class.forName call keeps ClassNotFoundException.
+    if (thread->current_exception && thread->vm->_cached_classdescs &&
+        instanceof(thread->current_exception->descriptor, cached_classes(thread->vm)->class_not_found_exception)) {
+      handle *cause = make_handle(thread, thread->current_exception);
+      thread->current_exception = nullptr;
+      raise_vm_exception(thread, STR("java/lang/NoClassDefFoundError"), info->name);
+      if (thread->current_exception &&
+          thread->current_exception->descriptor == cached_classes(thread->vm)->no_class_def_found_error)
+        ((struct native_Throwable *)thread->current_exception)->cause = cause->obj;
+      drop_handle(thread, cause);
+    }
     info->vm_object = thread->current_exception;
     return -1;
   }
@@ -2382,10 +2399,14 @@ doit:
 
       u8 argc = self->argc = self->method->descriptor->args_count;
       if (self->doing_var_handle) {
-        memmove(args->sp_ + 1, args->sp_, sizeof(stack_value) * argc); // includes objectref
+        // The invoker adds one MethodHandle before the VarHandle and arguments.
+        DCHECK(argc >= 2);
+        memmove(args->sp_ + 1, args->sp_, sizeof(stack_value) * (argc - 1));
       }
       args->sp_->obj = (void *)mh;
       self->frame = push_frame(thread, self->method, args->sp_, argc);
+      if (!self->frame)
+        ASYNC_RETURN_VOID();
 
       // TODO arena allocate this in the VM so that it gets freed appropriately
       // if the VM is deleted
@@ -2425,37 +2446,21 @@ doit:
 
     self->result = make_handle(thread, get_async_result(call_interpreter).obj);
 
-    // Second, a reference to an instance of java.lang.invoke.MethodType is obtained as if by invocation of the
-    // accessModeType method of java.lang.invoke.VarHandle on the instance objectref, with the instance of
-    // java.lang.invoke.VarHandle.AccessMode as the argument.
-    cp_method *accessModeType =
-        method_lookup(self->vh->obj->descriptor, STR("accessModeType"),
-                      STR("(Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodType;"), true, false);
-    DCHECK(accessModeType);
-
-    // Now invoke it with the result of the previous call
-    stack_value arg2[] = {{.obj = (void *)self->vh->obj}, {.obj = self->result->obj}};
-    AWAIT(call_interpreter, thread, accessModeType, arg2);
-    if (thread->current_exception) {
-      drop_handle(thread, self->vh);
-      drop_handle(thread, self->result);
-      ASYNC_RETURN_VOID();
-    }
-
-    // Third, a reference to an instance of java.lang.invoke.MethodHandle is obtained as if by invocation of the
-    // varHandleExactInvoker method of java.lang.invoke.MethodHandles with the instance of
-    // java.lang.invoke.VarHandle.AccessMode as the first argument and the instance of java.lang.invoke.MethodType
-    // as the second argument. The resulting instance is called the invoker method handle.
+    // Build an invoker for the *call site's* descriptor. Using the handle's
+    // own accessModeType here loses requested conversions and can even copy
+    // the wrong number of arguments for a mismatched descriptor.
     classdesc *MethodHandles = cached_classes(thread->vm)->method_handles;
     CHECK(MethodHandles);
-    stack_value arg3[] = {{.obj = self->result->obj}, {.obj = get_async_result(call_interpreter).obj}};
-    cp_method *varHandleExactInvoker =
-        method_lookup(MethodHandles, STR("varHandleExactInvoker"),
+    struct native_VarHandle *vh = (void *)self->vh->obj;
+    slice invoker = vh->exact ? STR("varHandleExactInvoker") : STR("varHandleInvoker");
+    cp_method *factory =
+        method_lookup(MethodHandles, invoker,
                       STR("(Ljava/lang/invoke/VarHandle$AccessMode;Ljava/lang/invoke/MethodType;)"
                           "Ljava/lang/invoke/MethodHandle;"),
                       true, false);
-    DCHECK(varHandleExactInvoker);
-    AWAIT(call_interpreter, thread, varHandleExactInvoker, arg3);
+    DCHECK(factory);
+    stack_value args2[] = {{.obj = self->result->obj}, {.obj = (void *)provider_mt}};
+    AWAIT(call_interpreter, thread, factory, args2);
     if (thread->current_exception) {
       drop_handle(thread, self->vh);
       drop_handle(thread, self->result);

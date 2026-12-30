@@ -918,6 +918,16 @@ null
 )");
 }
 
+TEST_CASE("MemberName resolution by exact signature and reference kind") {
+  auto result = run_test_case("test_files/member_resolution", true, "MemberResolution");
+  REQUIRE(result.stdout_ == "overloads\nconstructor and method\nfield access\ndescriptor mismatch\n");
+}
+
+TEST_CASE("Signature polymorphic handles") {
+  auto result = run_test_case("test_files/signature_calls", true, "SignatureCalls");
+  REQUIRE(result.stdout_ == "exact and adapted\nreferences\nvariables\n");
+}
+
 TEST_CASE("Class loading, linkage failures and method handles") {
   auto result = run_test_case("test_files/linkage", true, "Linkage");
   REQUIRE(result.stdout_ == "initialisation\nloaders\nmethod handles\narrays\nbootstrap\n");

@@ -427,10 +427,6 @@ typedef struct vm {
   // name -> padding bytes)
   string_hash_table class_padding;
 
-  // Modules own their descriptors. Package entries borrow them.
-  string_hash_table modules;
-  string_hash_table module_packages;
-
   // Overrides for stdio (if nullptr, uses the default implementation)
   read_bytes read_stdin;
   poll_available_bytes poll_available_stdin;
@@ -503,9 +499,10 @@ typedef struct module {
   // TODO add exports, imports, yada yada
 } module;
 
-module *define_module(vm *vm, slice module_name, obj_header *mirror);
-void bind_module_packages(vm *vm);
-module *module_for_name(vm *vm, slice name);
+module *define_module(vm *vm, classloader *cl, slice module_name, obj_header *mirror);
+void bind_module_packages(classloader *cl);
+module *module_for_name(classloader *cl, slice name);
+bool is_image_loader(obj_header *mirror);
 
 typedef struct {
   // Overrides for stdio (if nullptr, uses the default implementation)
@@ -735,6 +732,8 @@ classdesc *bootstrap_lookup_class(vm_thread *thread, slice name);
 
 classdesc *bootstrap_lookup_class_impl(vm_thread *thread, slice name, bool raise_class_not_found);
 classdesc *define_bootstrap_class(vm_thread *thread, slice chars, const u8 *classfile_bytes, size_t classfile_len);
+classdesc *define_named_class(vm_thread *thread, classloader *cl, slice name, const u8 *bytes,
+                              size_t length, bool hidden);
 classdesc *define_class(vm_thread *thread, classloader *cl, slice chars, const u8 *classfile_bytes,
                         size_t classfile_len);
 cp_method *method_lookup(classdesc *classdesc, const slice name, const slice descriptor, bool superclasses,

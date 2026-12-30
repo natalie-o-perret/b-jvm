@@ -5,6 +5,8 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
 
+const classfiles = process.argv.includes('--classfiles')
+const output = process.argv.slice(2).find(arg => arg !== '--classfiles')
 const root = fileURLToPath(new URL('../..', import.meta.url))
 const tmp = mkdtempSync(join(tmpdir(), 'bjvm-jit-'))
 try {
@@ -13,20 +15,30 @@ try {
   writeFileSync(join(tmp, 'config.h'), config.replace(/#cmakedefine01 (\w+)/g,
     (_, key) => `#define ${key} ${Number(enabled.has(key))}`))
   const emit = join(tmp, 'emit')
+  if (classfiles) {
+    execFileSync('javac', ['--release', '17', '-d', tmp, 'test/jit/JitProbe.java'], {cwd: root, stdio: 'inherit'})
+  }
   execFileSync(process.env.CC || 'cc', [
     '-std=gnu23', '-I' + tmp, '-Ivm', '-Ivendor', '-ffunction-sections', '-fdata-sections',
     ...(process.env.SANITIZE ? ['-fsanitize=address,undefined', '-fno-sanitize-recover=all'] : []),
+    ...(classfiles ? ['-DTEST_CLASSFILES', 'vm/classfile.c', 'vm/analysis.c', 'vm/util.c', 'vm/stackmaptable.c'] : []),
     'test/jit/emit.c', 'vm/jit_order.c', 'vm/pretty_print.c', 'vm/wasm/wasm_utils.c', 'vm/adt.c', 'vendor/stb_ds.c',
     '-Wl,--gc-sections', '-lm', '-o', emit
   ], {cwd: root, stdio: 'inherit'})
-  const bytes = execFileSync(emit, [], {stdio: ['ignore', 'pipe', 'inherit']})
-  if (process.argv[2]) writeFileSync(process.argv[2], bytes)
+  const bytes = execFileSync(emit, classfiles ? [join(tmp, 'JitProbe.class')] : [], {stdio: ['ignore', 'pipe', 'inherit']})
+  if (output) writeFileSync(output, bytes)
   const module = new WebAssembly.Module(bytes)
   const {exports: f} = new WebAssembly.Instance(module, {
     env2: {memory: new WebAssembly.Memory({initial: 1}),
            table: new WebAssembly.Table({initial: 1, element: 'anyfunc'})},
     env: {wasm_runtime_throw_div0: assert.fail, wasm_runtime_drem: (x, y) => x % y}
   })
+  if (classfiles) {
+    const inputs = [-1, 0, 1, 2, 20, 100000]
+    const reference = execFileSync('java', ['-cp', tmp, 'JitProbe', ...inputs.map(String)], {encoding: 'utf8'})
+    assert.deepEqual(inputs.map(n => f.fromClass(0, 0, n)), reference.trim().split(/\s+/).map(Number))
+    console.log('Class-file loop matched Java, 11 unsupported methods rejected before publication')
+  }
   assert.equal(f.choose(0), -65)
   assert.equal(f.choose(-1), 129)
   assert.deepEqual(f.pair(), [3.25, -9223372036854775808n])

@@ -17,7 +17,9 @@ This table tracks the 20 issues open on [anematode/b-jvm](https://github.com/ane
 | [74](https://github.com/anematode/b-jvm/issues/74) | Compact in source order using a per-page bitmap and popcount relocation index. Keep a relocated scheduler root vector attached to the collector. | In a 64 MiB VM, allocate 96 MiB while retaining locked objects, cycles, arrays, JS handles and 640 queued strings. Repeat with explicit collections. |
 | [78](https://github.com/anematode/b-jvm/issues/78) | [Standalone code generator tests](../test/jit/README.md) with an optional Wasm file for disassembly. | GCC builds the emitter, Node validates and executes 11 exports. Also exercised with ASan and UBSan. |
 | [80](https://github.com/anematode/b-jvm/issues/80) | Extract and validate block ordering for the experimental compiler. | The native harness covers malformed dominators, duplicated indexes and 65,535 blocks. |
+| [97](https://github.com/anematode/b-jvm/issues/97) | Use the call-site descriptor for MethodHandle and VarHandle calls. Respect exact invocation and preserve Java exceptions. | `SignatureCalls` and `Linkage` exercise exact and adapted calls, boxing, widening, reference checks, null receivers, CAS, WrongMethodTypeException and BootstrapMethodError. |
 | [103](https://github.com/anematode/b-jvm/issues/103) | [Interpreter guide](interpreter.md) and comments beside the dispatch, stack caching, suspension and root handling code. | Guide includes an instruction walkthrough and checks for changes. |
+| [111](https://github.com/anematode/b-jvm/issues/111) | Split member resolution and VM metadata handling. Remove the unused getMembers stub after checking the JDK 21 and 23 call sites. | `MemberResolution` exercises overloaded methods, constructors, fields and invalid descriptors on OpenJDK and Wasm. |
 | [113](https://github.com/anematode/b-jvm/issues/113) | Class loader regression fixtures, including independent definitions, delegation and rejected names. | `test/test_files/linkage` and `interface_defaults` run on OpenJDK and Wasm. |
 | [114](https://github.com/anematode/b-jvm/issues/114) | Batch runnable calls, yield to browser timers and wake on new work. | Browser tests cover sleeping threads, ordering, joins, sync versus async calls and cancellation. |
 
@@ -25,12 +27,10 @@ This table tracks the 20 issues open on [anematode/b-jvm](https://github.com/ane
 
 | Issue | Working now | Remaining work |
 | --- | --- | --- |
-| [26](https://github.com/anematode/b-jvm/issues/26) | Classpath setup reports failures through the requesting VM's stderr and JS exceptions. Truncated JAR entries fail cleanly. | Other VM subsystems still mix assertions, Java exceptions and native status codes. |
-| [27](https://github.com/anematode/b-jvm/issues/27) | JDK package ownership, primitive and array mirrors, and JavaCompiler service discovery in the flat runtime image. | Module reads, exports, access checks and independent module layers. The built-in loader can resolve a named platform class eagerly. |
+| [26](https://github.com/anematode/b-jvm/issues/26) | Classpath setup reports failures through the requesting VM's stderr and JS exceptions. Truncated JAR entries fail cleanly. Class definition checks offsets and names. Symbolic resolution preserves the cause of a missing dependency. | Other VM subsystems still mix assertions, Java exceptions and native status codes. |
+| [27](https://github.com/anematode/b-jvm/issues/27) | Separate named and unnamed modules per loader, boot package ownership, primitive and array mirrors, and JavaCompiler service discovery. | Module reads, exports, access checks and independent module layers. The built-in loader can resolve a named platform class eagerly. |
 | [77](https://github.com/anematode/b-jvm/issues/77) | More arithmetic, branch, ordering, helper and fallback cases in the experimental code generator. | GC spills, exception exits and handing a compiled frame back to the interpreter. Automatic JIT selection remains disabled. |
-| [79](https://github.com/anematode/b-jvm/issues/79) | Standalone tests for refusing compilation of unsupported operations. | Run and check each runtime deoptimisation path after compiled-frame handoff exists. Compile-time fallback does not test deoptimisation. |
-| [97](https://github.com/anematode/b-jvm/issues/97) | MethodHandle.invokeExact argument and result checks, WrongMethodTypeException and BootstrapMethodError. | General signature-polymorphic adaptation, particularly VarHandle. |
-| [111](https://github.com/anematode/b-jvm/issues/111) | Refactor member resolution and getMemberVMInfo. | MethodHandleNatives.getMembers is still a stub. |
+| [79](https://github.com/anematode/b-jvm/issues/79) | 63 fallback checks, 11 rejected Java methods and a compiled loop checked against OpenJDK for six inputs. | Run and check each runtime deoptimisation path after compiled-frame handoff exists. Compile-time fallback does not test deoptimisation. |
 
 ## Reproduce
 
@@ -46,7 +46,7 @@ cmake --build "$BOVINE_BUILD" --parallel 4 --target bjvm_main
 node js/test/run.mjs
 node js/test/run.mjs --benchmark >> history.jsonl
 node js/test/history.mjs < history.jsonl > history.svg
-node test/jit/run.mjs
+node test/jit/run.mjs --classfiles
 bash js/playground/build.sh
 node js/playground/test.mjs
 ```

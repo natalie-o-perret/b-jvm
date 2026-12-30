@@ -23,6 +23,10 @@ public class Linkage {
             return defineClass("Payload", data, 0, data.length);
         }
 
+        Class<?> defineSlice(String name, byte[] bytes, int offset, int length) {
+            return defineClass(name, bytes, offset, length);
+        }
+
         Class<?> initiated() { return findLoadedClass("Payload"); }
     }
 
@@ -40,6 +44,26 @@ public class Linkage {
 
     static void loaders() throws Exception {
         byte[] bytes = payload();
+        Loader anonymous = new Loader();
+        byte[] padded = new byte[bytes.length + 17];
+        System.arraycopy(bytes, 0, padded, 13, bytes.length);
+        check(anonymous.defineSlice(null, padded, 13, bytes.length) == anonymous.initiated());
+        try {
+            new Loader().defineSlice("Mismatched", bytes, 0, bytes.length);
+            throw new AssertionError();
+        } catch (NoClassDefFoundError expected) {}
+        try {
+            anonymous.defineSlice(null, padded, 18, bytes.length);
+            throw new AssertionError();
+        } catch (IndexOutOfBoundsException expected) {}
+        byte[] missing = bytes.clone();
+        replaceLastByte(missing, "java/util/function/IntFunction", 'Z');
+        try {
+            new Loader().define(missing);
+            throw new AssertionError();
+        } catch (NoClassDefFoundError expected) {
+            check(expected.getCause() instanceof ClassNotFoundException);
+        }
         Loader a = new Loader();
         Loader b = new Loader();
         try {
@@ -49,6 +73,12 @@ public class Linkage {
         Class<?> p = a.define(bytes);
         Class<?> q = b.define(bytes);
         check(p != q && p.getClassLoader() == a && q.getClassLoader() == b);
+        check(p.getModule() == a.getUnnamedModule());
+        check(q.getModule() == b.getUnnamedModule() && p.getModule() != q.getModule());
+        check(p.getModule().getClassLoader() == a);
+        check(!p.getModule().isNamed() && p.getModule().canRead(Object.class.getModule()));
+        System.gc();
+        check(p.getModule() == a.getUnnamedModule());
         Loader delegate = new Loader();
         delegate.supplied = String.class;
         try {
@@ -59,6 +89,7 @@ public class Linkage {
         delegate.supplied = q;
         check(Class.forName("Payload", false, delegate) == q);
         check(delegate.initiated() == q);
+        check(Class.forName("[LPayload;", false, delegate).getModule() == b.getUnnamedModule());
         check(Class.forName("[LPayload;", false, delegate).getComponentType() == q);
         try {
             delegate.define(bytes);

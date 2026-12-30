@@ -1,5 +1,6 @@
 #include "objects.h"
 #include "arrays.h"
+#include "exceptions.h"
 
 #include <natives-dsl.h>
 
@@ -20,7 +21,15 @@ DECLARE_NATIVE("java/lang", Module, defineModule0,
     return value_null(); // oom
   }
 
-  module *owner = define_module(thread->vm, hslc(s), args[0].handle->obj);
+  object loader = LoadFieldObject(args[0].handle->obj, "java/lang/ClassLoader", "loader");
+  classloader *cl = is_image_loader(loader) ? thread->vm->bootstrap_classloader
+                                          : unmirror_classloader(thread->vm, loader);
+  if (hash_table_lookup(&cl->modules, s.chars, s.len)) {
+    raise_vm_exception(thread, STR("java/lang/IllegalStateException"), hslc(s));
+    free_heap_str(s);
+    return value_null();
+  }
+  module *owner = define_module(thread->vm, cl, hslc(s), args[0].handle->obj);
   free_heap_str(s);
 
   // The runtime image is a flat classpath, so recover boot package ownership
@@ -34,10 +43,10 @@ DECLARE_NATIVE("java/lang", Module, defineModule0,
       for (u32 j = 0; j < package.len; ++j)
         if (package.chars[j] == '.')
           package.chars[j] = '/';
-      (void)hash_table_insert(&thread->vm->module_packages, package.chars, package.len, owner);
+      (void)hash_table_insert(&cl->module_packages, package.chars, package.len, owner);
       free_heap_str(package);
     }
-    bind_module_packages(thread->vm);
+    bind_module_packages(cl);
   }
 
   return value_null();

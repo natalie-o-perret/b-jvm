@@ -1,4 +1,5 @@
 #include "bjvm.h"
+#include <exceptions.h>
 #include <natives-dsl.h>
 
 DECLARE_ASYNC_NATIVE("java/lang/invoke", MethodHandle, linkToVirtual, "([Ljava/lang/Object;)Ljava/lang/Object;",
@@ -8,6 +9,10 @@ DECLARE_ASYNC_NATIVE("java/lang/invoke", MethodHandle, linkToVirtual, "([Ljava/l
   struct native_MemberName *mn = (void *)args[argc - 1].handle->obj;
   cp_method *method = mn->vmtarget;
   DCHECK(method);
+  if (!args[0].handle->obj) {
+    raise_null_pointer_exception(thread);
+    ASYNC_RETURN(value_null());
+  }
 
   self->unhandled = malloc(sizeof(stack_value) * argc);
   if (!self->unhandled) {
@@ -37,6 +42,10 @@ DECLARE_ASYNC_NATIVE("java/lang/invoke", MethodHandle, linkToInterface, "([Ljava
   struct native_MemberName *mn = (void *)args[argc - 1].handle->obj;
   cp_method *method = mn->vmtarget;
   DCHECK(method);
+  if (!args[0].handle->obj) {
+    raise_null_pointer_exception(thread);
+    ASYNC_RETURN(value_null());
+  }
 
   self->unhandled = malloc(sizeof(stack_value) * argc);
   if (!self->unhandled) {
@@ -65,6 +74,10 @@ DECLARE_ASYNC_NATIVE("java/lang/invoke", MethodHandle, linkToSpecial, "([Ljava/l
   struct native_MemberName *mn = (void *)args[argc - 1].handle->obj;
   cp_method *method = mn->vmtarget;
   DCHECK(method);
+  if (!args[0].handle->obj) {
+    raise_null_pointer_exception(thread);
+    ASYNC_RETURN(value_null());
+  }
 
   self->unhandled = malloc(sizeof(stack_value) * argc);
   if (!self->unhandled) {
